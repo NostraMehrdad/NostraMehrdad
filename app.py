@@ -942,7 +942,189 @@ def nearby_fibs(fibs, price, max_n=4):
     items = sorted(fibs.items(), key=lambda x: abs(float(x[1]) - price))
     return dict(items[:max_n])
 
-def format_levels_block(price, df, fibs, geo):
+# ===================== Stop Hunt + هارمونیک (هم‌راستایی) =====================
+
+def detect_equal_levels(df, lookback=40, tol_pct=0.12):
+    """خوشه‌های equal high / equal low (استخر استاپ خرده‌فروش)."""
+    if df is None or len(df) < lookback:
+        return {"eq_highs": [], "eq_lows": []}
+    sub = df.tail(lookback)
+    highs = sub["high"].values
+    lows = sub["low"].values
+    eq_h, eq_l = [], []
+    for i in range(len(highs)):
+        for j in range(i + 3, len(highs)):
+            if abs(highs[i] - highs[j]) / max(highs[i], 1e-12) * 100 <= tol_pct:
+                eq_h.append(float((highs[i] + highs[j]) / 2))
+            if abs(lows[i] - lows[j]) / max(lows[i], 1e-12) * 100 <= tol_pct:
+                eq_l.append(float((lows[i] + lows[j]) / 2))
+    # یکتا و نزدیک‌ترین‌ها
+    def uniq_near(vals, n=3):
+        if not vals:
+            return []
+        vals = sorted(set([round(v, 6) for v in vals]))
+        return vals[-n:] if len(vals) > n else vals
+    return {"eq_highs": uniq_near(eq_h), "eq_lows": uniq_near(eq_l)}
+
+def detect_stop_hunt(df, lookback=24):
+    """
+    مدل Stop Hunt:
+    - جاروب زیر حمایت / بالای مقاومت (شادو تیز)
+    - کلوز برگشت داخل رنج (نه شکست بدنه‌ای)
+    خروجی: نوع جاروب + سطح + اکستریم شادو (برای SL پشت نقدینگی)
+    """
+    out = {
+        "type": None,  # bullish_sweep | bearish_sweep
+        "level": None,
+        "extreme": None,
+        "note": None,
+        "ok": False,
+    }
+    if df is None or len(df) < lookback + 5:
+        return out
+    sub = df.tail(lookback).copy().reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    # سوئینگ‌های ساده
+    win = min(5, len(sub) // 4)
+    swing_low = float(sub["low"].iloc[:-2].min())
+    swing_high = float(sub["high"].iloc[:-2].max())
+    last = sub.iloc[-1]
+    prev = sub.iloc[-2]
+    # Long stop hunt: شادو زیر swing low سپس کلوز بالاتر از سطح
+    wick_low = float(last["low"])
+    wick_high = float(last["high"])
+    close = float(last["close"])
+    open_ = float(last["open"])
+    body_low = min(open_, close)
+    body_high = max(open_, close)
+    # جاروب نزولی نقدینگی (برای لانگ)
+    if wick_low < swing_low - atr * 0.05 and close > swing_low and (swing_low - wick_low) >= atr * 0.35:
+        # بدنه نباید زیر سطح بسته شده باشد
+        if body_low >= swing_low - atr * 0.15:
+            out.update({
+                "type": "bullish_sweep",
+                "level": swing_low,
+                "extreme": wick_low,
+                "note": f"Stop Hunt لانگ: جاروب زیر {pfmt(swing_low)} و برگشت",
+                "ok": True,
+            })
+            return out
+    # جاروب صعودی نقدینگی (برای شورت)
+    if wick_high > swing_high + atr * 0.05 and close < swing_high and (wick_high - swing_high) >= atr * 0.35:
+        if body_high <= swing_high + atr * 0.15:
+            out.update({
+                "type": "bearish_sweep",
+                "level": swing_high,
+                "extreme": wick_high,
+                "note": f"Stop Hunt شورت: جاروب بالای {pfmt(swing_high)} و برگشت",
+                "ok": True,
+            })
+            return out
+    # شادو قوی روی کندل قبلی هم چک شود
+    wick_low2 = float(prev["low"])
+    wick_high2 = float(prev["high"])
+    close2 = float(prev["close"])
+    if wick_low2 < swing_low - atr * 0.05 and close2 > swing_low and close > swing_low:
+        if (swing_low - wick_low2) >= atr * 0.4:
+            out.update({
+                "type": "bullish_sweep",
+                "level": swing_low,
+                "extreme": min(wick_low, wick_low2),
+                "note": f"Stop Hunt لانگ (تأیید ۲ کندل) زیر {pfmt(swing_low)}",
+                "ok": True,
+            })
+            return out
+    if wick_high2 > swing_high + atr * 0.05 and close2 < swing_high and close < swing_high:
+        if (wick_high2 - swing_high) >= atr * 0.4:
+            out.update({
+                "type": "bearish_sweep",
+                "level": swing_high,
+                "extreme": max(wick_high, wick_high2),
+                "note": f"Stop Hunt شورت (تأیید ۲ کندل) بالای {pfmt(swing_high)}",
+                "ok": True,
+            })
+            return out
+    return out
+
+def detect_harmonic_confluence(df, lookback=60):
+    """
+    هم‌راستایی ساده هارمونیک روی آخرین سوئینگ‌ها (AB=CD / Gartley-like).
+    فقط برای تارگت و منطقه ورود — شرط اجباری سیگنال نیست.
+    """
+    result = {"pattern": None, "d_level": None, "targets": [], "note": None, "ok": False}
+    if df is None or len(df) < lookback:
+        return result
+    nodes = detect_swing_nodes(df.tail(lookback).reset_index(drop=True), lb=2, atr_mult=0.55)
+    if len(nodes) < 4:
+        return result
+    # آخرین ۴ نقطه به ترتیب زمانی
+    pts = nodes[-4:]
+    # نیاز به تناوب high/low
+    types = [p["type"] for p in pts]
+    prices = [p["price"] for p in pts]
+    # XA, AB, BC, CD تقریبی
+    # برای سادگی: X=pts[0], A=pts[1], B=pts[2], C=pts[3] اگر الگو باشد
+    X, A, B, C = prices[0], prices[1], prices[2], prices[3]
+    def ratio(a, b):
+        if abs(a) < 1e-12:
+            return None
+        return abs(b - a) / abs(a) * 100 if False else abs((b - a) / (a if abs(a) > 1e-12 else 1))
+    # نسبت‌های طولی
+    XA = abs(A - X)
+    AB = abs(B - A)
+    BC = abs(C - B)
+    if XA < 1e-12 or AB < 1e-12:
+        return result
+    ab_xa = AB / XA
+    bc_ab = BC / AB if AB > 1e-12 else 0
+    # AB=CD تقریبی: پیش‌بینی D
+    cd_pred = BC  # AB=CD ساده
+    # جهت: اگر C پایین‌تر از B در روند صعودی بالقوه
+    if types[-1] == "low" and types[-2] == "high":
+        # احتمال Bullish: D پایین‌تر برای تکمیل
+        D = C - cd_pred
+        # Gartley-like: AB ~ 0.618 XA
+        if 0.55 <= ab_xa <= 0.70:
+            result.update({
+                "pattern": "Gartley/AB=CD (صعودی محتمل)",
+                "d_level": D,
+                "targets": [C + 0.38 * abs(A - D) if D else None, C + 0.68 * abs(A - D) if D else None],
+                "note": f"هم‌راستایی هارمونیک صعودی | D≈{pfmt(D)}",
+                "ok": True,
+            })
+        elif 0.35 <= ab_xa <= 0.55:
+            result.update({
+                "pattern": "Bat/AB=CD (صعودی محتمل)",
+                "d_level": D,
+                "targets": [C + 0.38 * abs(A - D) if D else None, C + 0.68 * abs(A - D) if D else None],
+                "note": f"هم‌راستایی Bat صعودی | D≈{pfmt(D)}",
+                "ok": True,
+            })
+    elif types[-1] == "high" and types[-2] == "low":
+        D = C + cd_pred
+        if 0.55 <= ab_xa <= 0.70:
+            result.update({
+                "pattern": "Gartley/AB=CD (نزولی محتمل)",
+                "d_level": D,
+                "targets": [C - 0.38 * abs(A - D) if D else None, C - 0.68 * abs(A - D) if D else None],
+                "note": f"هم‌راستایی هارمونیک نزولی | D≈{pfmt(D)}",
+                "ok": True,
+            })
+        elif 0.35 <= ab_xa <= 0.55:
+            result.update({
+                "pattern": "Bat/AB=CD (نزولی محتمل)",
+                "d_level": D,
+                "targets": [C - 0.38 * abs(A - D) if D else None, C - 0.68 * abs(A - D) if D else None],
+                "note": f"هم‌راستایی Bat نزولی | D≈{pfmt(D)}",
+                "ok": True,
+            })
+    # پاکسازی تارگت‌های None
+    result["targets"] = [t for t in (result.get("targets") or []) if t is not None]
+    return result
+
+def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_levels=None):
     lines = ["📐 <b>سطوح پیش‌رو (۴H بسته‌شده)</b>"]
     last = df.iloc[-1]
     for name, key in [("SMA20", "sma20"), ("SMA50", "sma50"), ("SMA200", "sma200"),
@@ -967,6 +1149,27 @@ def format_levels_block(price, df, fibs, geo):
     if geo.get("level_864"):
         lv = float(geo["level_864"])
         lines.append(f"• ۸۶٫۴٪: <code>{pfmt(lv)}</code> ({(lv - price) / price * 100:+.2f}%)")
+    # Stop Hunt / نقدینگی
+    if stop_hunt and stop_hunt.get("ok"):
+        lines.append(f"\n🎯 <b>Stop Hunt</b>: {esc(stop_hunt.get('note'))}")
+        if stop_hunt.get("extreme") is not None:
+            lines.append(f"• اکستریم جاروب: <code>{pfmt(stop_hunt['extreme'])}</code> (SL باید پشت این باشد)")
+        if stop_hunt.get("level") is not None:
+            lines.append(f"• سطح جاروب‌شده: <code>{pfmt(stop_hunt['level'])}</code>")
+    if eq_levels:
+        if eq_levels.get("eq_highs"):
+            lines.append("• Equal Highs: " + " | ".join(f"<code>{pfmt(v)}</code>" for v in eq_levels["eq_highs"][:3]))
+        if eq_levels.get("eq_lows"):
+            lines.append("• Equal Lows: " + " | ".join(f"<code>{pfmt(v)}</code>" for v in eq_levels["eq_lows"][:3]))
+    # هارمونیک
+    if harmonic and harmonic.get("ok"):
+        lines.append(f"\n🦋 <b>هارمونیک</b>: {esc(harmonic.get('pattern'))}")
+        if harmonic.get("d_level") is not None:
+            lines.append(f"• سطح D: <code>{pfmt(harmonic['d_level'])}</code>")
+        for i, t in enumerate(harmonic.get("targets") or [], 1):
+            lines.append(f"• تارگت هارمونیک {i}: <code>{pfmt(t)}</code>")
+        if harmonic.get("note"):
+            lines.append(f"• {esc(harmonic['note'])}")
     return "\n".join(lines)
 
 def classify_market_regime(df):
@@ -1209,6 +1412,7 @@ def calculate_signal_score(
     nds_results, rsi, funding, volume_ratio, higher_bias,
     macd_hist=None, geo=None, regime_info=None, tf_align=None,
     btc_bias=None, is_alt=False, session=None,
+    stop_hunt=None, harmonic=None,
 ):
     score, reasons, risks = 50.0, [], []
     if session:
@@ -1254,6 +1458,29 @@ def calculate_signal_score(
         if bb == "نزولی" and higher_bias == "صعودی":
             score -= 12
             risks.append("BTC نزولی")
+    # Stop Hunt هم‌راستا با جهت
+    if stop_hunt and stop_hunt.get("ok"):
+        ht = stop_hunt.get("type")
+        if higher_bias == "صعودی" and ht == "bullish_sweep":
+            score += 8
+            reasons.append(stop_hunt.get("note") or "Stop Hunt لانگ تأیید شد")
+        elif higher_bias == "نزولی" and ht == "bearish_sweep":
+            score += 8
+            reasons.append(stop_hunt.get("note") or "Stop Hunt شورت تأیید شد")
+        elif ht:
+            score -= 3
+            risks.append("جاروب نقدینگی خلاف جهت غالب")
+    # هارمونیک فقط هم‌راستایی
+    if harmonic and harmonic.get("ok"):
+        pat = (harmonic.get("pattern") or "")
+        if higher_bias == "صعودی" and "صعودی" in pat:
+            score += 4
+            reasons.append(harmonic.get("note") or pat)
+        elif higher_bias == "نزولی" and "نزولی" in pat:
+            score += 4
+            reasons.append(harmonic.get("note") or pat)
+        else:
+            reasons.append(f"هارمونیک: {pat} (فقط مشاهده)")
     if 40 <= rsi <= 60:
         score += 4
         reasons.append(f"RSI {rsi:.1f}")
@@ -1288,31 +1515,42 @@ def calculate_signal_score(
 def calculate_dollar_sl_tp(
     entry, direction, atr, margin=5.0, leverage=8, risk_dollar=0.5,
     structure_low=None, structure_high=None, sl_hint=None, tp_hint=None, min_rr=MIN_RR,
+    hunt_extreme=None,
 ):
+    """
+    SL پشت استخر نقدینگی (Stop Hunt): اگر hunt_extreme داده شود،
+    استاپ را آن‌سوی اکستریم جاروب می‌گذاریم نه روی سطح واضح.
+    """
     position_size = margin * leverage
     price_risk = (risk_dollar / position_size) * entry
     final_distance = max(price_risk, atr * 1.5 * 0.85)
+    buf = max(atr * 0.15, entry * 0.0008)
     if direction == "LONG":
         sl = entry - final_distance
+        if hunt_extreme is not None and hunt_extreme < entry:
+            # SL پشت اکستریم جاروب (مدل Stop Hunt)
+            sl = min(sl, float(hunt_extreme) - buf)
         if sl_hint and sl_hint < entry:
             sl = min(sl, sl_hint)
-        elif structure_low and structure_low < entry:
-            sl = min(sl, structure_low - atr * 0.1)
+        if structure_low and structure_low < entry:
+            # نه دقیقاً روی سوئینگ — کمی پایین‌تر
+            sl = min(sl, structure_low - buf)
         risk_dist = entry - sl
         tp = entry + risk_dist * min_rr
         if tp_hint and tp_hint > entry:
             tp = max(tp, tp_hint)
     else:
         sl = entry + final_distance
+        if hunt_extreme is not None and hunt_extreme > entry:
+            sl = max(sl, float(hunt_extreme) + buf)
         if sl_hint and sl_hint > entry:
             sl = max(sl, sl_hint)
-        elif structure_high and structure_high > entry:
-            sl = max(sl, structure_high + atr * 0.1)
+        if structure_high and structure_high > entry:
+            sl = max(sl, structure_high + buf)
         risk_dist = sl - entry
         tp = entry - risk_dist * min_rr
         if tp_hint and tp_hint < entry:
             tp = min(tp, tp_hint)
-    # دقت اعشار بر اساس اندازه entry
     if abs(entry) >= 100:
         return round(sl, 1), round(tp, 1)
     if abs(entry) >= 10:
@@ -2062,6 +2300,11 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         is_alt = symbol not in ("BTCUSDT", "BTCUSD", "BTC")
         btc_bias = get_btc_structure_bias() if is_alt else None
 
+        # Stop Hunt + Equal levels + هارمونیک (هم‌راستایی)
+        stop_hunt = detect_stop_hunt(df_4h, lookback=28)
+        eq_levels = detect_equal_levels(df_4h, lookback=40, tol_pct=0.12)
+        harmonic = detect_harmonic_confluence(df_4h, lookback=60)
+
         rets = np.diff(np.log(df_4h["close"].values[-80:]))
         mu, sigma = float(np.mean(rets)), float(np.std(rets))
         rng = np.random.default_rng(int(abs(signal_price) * 100) % 10_000_007)
@@ -2071,6 +2314,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         score, reasons, risks, higher = calculate_signal_score(
             multi_nds, rsi, funding, vol_ratio, geo["bias"],
             macd_hist, geo, regime_info, tf_align, btc_bias, is_alt, session,
+            stop_hunt=stop_hunt, harmonic=harmonic,
         )
 
         onchain = None
@@ -2131,10 +2375,33 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                     entry = round(price, 2)
                 else:
                     entry = round(price, 4)
+                hunt_ext = None
+                if stop_hunt and stop_hunt.get("ok"):
+                    if direction == "LONG" and stop_hunt.get("type") == "bullish_sweep":
+                        hunt_ext = stop_hunt.get("extreme")
+                    elif direction == "SHORT" and stop_hunt.get("type") == "bearish_sweep":
+                        hunt_ext = stop_hunt.get("extreme")
+                # تارگت هارمونیک در صورت هم‌راستایی
+                harm_tp = None
+                if harmonic and harmonic.get("ok") and harmonic.get("targets"):
+                    if direction == "LONG":
+                        cands = [t for t in harmonic["targets"] if t > entry]
+                        if cands:
+                            harm_tp = min(cands)
+                    else:
+                        cands = [t for t in harmonic["targets"] if t < entry]
+                        if cands:
+                            harm_tp = max(cands)
+                tp_hint_use = geo.get("tp_hint")
+                if harm_tp is not None:
+                    tp_hint_use = harm_tp if tp_hint_use is None else (
+                        max(tp_hint_use, harm_tp) if direction == "LONG" else min(tp_hint_use, harm_tp)
+                    )
                 sl, tp = calculate_dollar_sl_tp(
                     entry, direction, atr, margin, lev, RISK_PER_TRADE,
                     structure_low=geo.get("last_low"), structure_high=geo.get("last_high"),
-                    sl_hint=geo.get("sl_hint"), tp_hint=geo.get("tp_hint"), min_rr=MIN_RR,
+                    sl_hint=geo.get("sl_hint"), tp_hint=tp_hint_use, min_rr=MIN_RR,
+                    hunt_extreme=hunt_ext,
                 )
                 set_signal_lock(uid, symbol, direction, entry, sl, tp, score, geo.get("reason") or "", session["name"], candle_close_ts)
                 zlo, zhi = compute_pullback_zone(direction, entry, atr, geo, price)
@@ -2249,7 +2516,10 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         detail1 = (
             f"<b>NDS</b>\n• مجوز {'✅' if geo.get('trade_allowed') else '❌'} | {esc(geo.get('reason'))}\n"
             f"• مقاومت <code>{pfmt(geo.get('last_high'))}</code> | حمایت <code>{pfmt(geo.get('last_low'))}</code>\n\n"
-            + format_levels_block(signal_price, df_4h, fibs, geo)
+            + format_levels_block(
+                signal_price, df_4h, fibs, geo,
+                stop_hunt=stop_hunt, harmonic=harmonic, eq_levels=eq_levels,
+            )
         )
         if is_strong and pb_zone:
             detail1 += (
