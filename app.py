@@ -1124,7 +1124,134 @@ def detect_harmonic_confluence(df, lookback=60):
     result["targets"] = [t for t in (result.get("targets") or []) if t is not None]
     return result
 
-def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_levels=None):
+def detect_corrective_wave(df, lookback=50):
+    """
+    نوع موج اصلاحی (الیوت) — ساده‌سازی عملیاتی:
+    Zigzag-like → Sharp Correction
+    Flat-like / Triangle-like → Sideway Correction
+    فقط برای هم‌راستایی با NDS؛ شمارش کامل الیوت انجام نمی‌شود.
+    """
+    out = {
+        "family": None,       # zigzag | flat | triangle | none
+        "subtype": None,      # zigzag / double_zigzag / regular_flat / contracting_triangle ...
+        "correction": None,   # sharp | sideway
+        "depth_pct": None,
+        "note": None,
+        "ok": False,
+    }
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.5)
+    if len(nodes) < 4:
+        return out
+    pts = nodes[-6:] if len(nodes) >= 6 else nodes
+    prices = [p["price"] for p in pts]
+    types = [p["type"] for p in pts]
+    # ABC تقریبی: سه موج آخر
+    if len(pts) < 3:
+        return out
+    a, b, c = prices[-3], prices[-2], prices[-1]
+    ta, tb, tc = types[-3], types[-2], types[-1]
+    # عمق اصلاح نسبت به موج قبلی
+    swing_span = max(prices) - min(prices)
+    if swing_span <= 0:
+        return out
+    ab = abs(b - a)
+    bc = abs(c - b)
+    depth = abs(c - a) / swing_span * 100
+    out["depth_pct"] = round(depth, 1)
+
+    # Triangle: دامنه در حال کوچک شدن (contracting) یا بزرگ شدن
+    if len(prices) >= 5:
+        ranges = [abs(prices[i] - prices[i - 1]) for i in range(1, len(prices))]
+        if len(ranges) >= 3:
+            early = sum(ranges[:2]) / 2
+            late = sum(ranges[-2:]) / 2
+            if early > 0 and late / early < 0.65:
+                out.update({
+                    "family": "triangle",
+                    "subtype": "contracting_triangle",
+                    "correction": "sideway",
+                    "note": f"Triangle انقباضی (Sideway) | عمق {out['depth_pct']}%",
+                    "ok": True,
+                })
+                return out
+            if early > 0 and late / early > 1.45:
+                out.update({
+                    "family": "triangle",
+                    "subtype": "expanding_triangle",
+                    "correction": "sideway",
+                    "note": f"Triangle انبساطی (Sideway) | عمق {out['depth_pct']}%",
+                    "ok": True,
+                })
+                return out
+
+    # Zigzag-like: اصلاح تند — BC نزدیک یا بزرگ‌تر از AB، جهت مخالف واضح
+    if ta != tc and tb != ta:
+        # موج C هم‌جهت با A در خلاف B
+        if ab > 0 and bc / ab >= 0.85 and depth >= 38:
+            # Double zigzag اگر نوسان زیاد
+            if len(pts) >= 5 and depth >= 50:
+                out.update({
+                    "family": "zigzag",
+                    "subtype": "double_zigzag",
+                    "correction": "sharp",
+                    "note": f"Zigzag تیز / Double (Sharp) | عمق {out['depth_pct']}%",
+                    "ok": True,
+                })
+            else:
+                out.update({
+                    "family": "zigzag",
+                    "subtype": "zigzag",
+                    "correction": "sharp",
+                    "note": f"Zigzag (Sharp Correction) | عمق {out['depth_pct']}%",
+                    "ok": True,
+                })
+            return out
+
+    # Flat-like: اصلاح کم‌عمق یا موج B نزدیک شروع A
+    if ab > 0 and depth < 50:
+        # Regular: C نزدیک پایان A
+        if abs(c - a) / max(ab, 1e-12) < 0.35:
+            out.update({
+                "family": "flat",
+                "subtype": "regular_flat",
+                "correction": "sideway",
+                "note": f"Flat معمولی (Sideway) | عمق {out['depth_pct']}%",
+                "ok": True,
+            })
+            return out
+        # Irregular / Running: B فراتر از شروع
+        if (tb == "high" and b > a) or (tb == "low" and b < a):
+            out.update({
+                "family": "flat",
+                "subtype": "irregular_flat",
+                "correction": "sideway",
+                "note": f"Flat نامنظم/Running (Sideway) | عمق {out['depth_pct']}%",
+                "ok": True,
+            })
+            return out
+        out.update({
+            "family": "flat",
+            "subtype": "flat",
+            "correction": "sideway",
+            "note": f"Flat (Sideway Correction) | عمق {out['depth_pct']}%",
+            "ok": True,
+        })
+        return out
+
+    if depth >= 50:
+        out.update({
+            "family": "zigzag",
+            "subtype": "zigzag",
+            "correction": "sharp",
+            "note": f"اصلاح تیز محتمل (Sharp) | عمق {out['depth_pct']}%",
+            "ok": True,
+        })
+    return out
+
+def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_levels=None, corrective=None):
     lines = ["📐 <b>سطوح پیش‌رو (۴H بسته‌شده)</b>"]
     last = df.iloc[-1]
     for name, key in [("SMA20", "sma20"), ("SMA50", "sma50"), ("SMA200", "sma200"),
@@ -1170,6 +1297,17 @@ def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_
             lines.append(f"• تارگت هارمونیک {i}: <code>{pfmt(t)}</code>")
         if harmonic.get("note"):
             lines.append(f"• {esc(harmonic['note'])}")
+    # موج اصلاحی الیوت (Zigzag/Flat/Triangle)
+    if corrective and corrective.get("ok"):
+        corr = corrective.get("correction") or "—"
+        fam = corrective.get("family") or "—"
+        sub = corrective.get("subtype") or "—"
+        lines.append(f"\n🌊 <b>موج اصلاحی</b>: {esc(fam)} / {esc(sub)}")
+        lines.append(f"• نوع: <b>{'تیز (Sharp)' if corr == 'sharp' else 'افقی (Sideway)' if corr == 'sideway' else esc(corr)}</b>")
+        if corrective.get("depth_pct") is not None:
+            lines.append(f"• عمق تقریبی: <code>{corrective['depth_pct']}%</code>")
+        if corrective.get("note"):
+            lines.append(f"• {esc(corrective['note'])}")
     return "\n".join(lines)
 
 def classify_market_regime(df):
@@ -1412,7 +1550,7 @@ def calculate_signal_score(
     nds_results, rsi, funding, volume_ratio, higher_bias,
     macd_hist=None, geo=None, regime_info=None, tf_align=None,
     btc_bias=None, is_alt=False, session=None,
-    stop_hunt=None, harmonic=None,
+    stop_hunt=None, harmonic=None, corrective=None,
 ):
     score, reasons, risks = 50.0, [], []
     if session:
@@ -1481,6 +1619,19 @@ def calculate_signal_score(
             reasons.append(harmonic.get("note") or pat)
         else:
             reasons.append(f"هارمونیک: {pat} (فقط مشاهده)")
+    # موج اصلاحی: بعد از Sharp احتمال ادامه روند؛ Sideway = صبر بیشتر
+    if corrective and corrective.get("ok"):
+        corr = corrective.get("correction")
+        note = corrective.get("note") or corrective.get("subtype") or ""
+        if corr == "sharp" and higher_bias in ("صعودی", "نزولی"):
+            score += 3
+            reasons.append(f"اصلاح تیز تکمیل‌شونده: {note}")
+        elif corr == "sideway":
+            if regime_info and regime_info.get("regime") == "رنج":
+                score -= 2
+                risks.append(f"اصلاح افقی/مثلثی: {note}")
+            else:
+                reasons.append(f"اصلاح افقی: {note} — ترجیح ورود بعد از شکست")
     if 40 <= rsi <= 60:
         score += 4
         reasons.append(f"RSI {rsi:.1f}")
@@ -2300,10 +2451,11 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         is_alt = symbol not in ("BTCUSDT", "BTCUSD", "BTC")
         btc_bias = get_btc_structure_bias() if is_alt else None
 
-        # Stop Hunt + Equal levels + هارمونیک (هم‌راستایی)
+        # Stop Hunt + Equal levels + هارمونیک + موج اصلاحی
         stop_hunt = detect_stop_hunt(df_4h, lookback=28)
         eq_levels = detect_equal_levels(df_4h, lookback=40, tol_pct=0.12)
         harmonic = detect_harmonic_confluence(df_4h, lookback=60)
+        corrective = detect_corrective_wave(df_4h, lookback=50)
 
         rets = np.diff(np.log(df_4h["close"].values[-80:]))
         mu, sigma = float(np.mean(rets)), float(np.std(rets))
@@ -2314,7 +2466,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         score, reasons, risks, higher = calculate_signal_score(
             multi_nds, rsi, funding, vol_ratio, geo["bias"],
             macd_hist, geo, regime_info, tf_align, btc_bias, is_alt, session,
-            stop_hunt=stop_hunt, harmonic=harmonic,
+            stop_hunt=stop_hunt, harmonic=harmonic, corrective=corrective,
         )
 
         onchain = None
@@ -2519,6 +2671,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             + format_levels_block(
                 signal_price, df_4h, fibs, geo,
                 stop_hunt=stop_hunt, harmonic=harmonic, eq_levels=eq_levels,
+                corrective=corrective,
             )
         )
         if is_strong and pb_zone:
