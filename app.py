@@ -1334,7 +1334,187 @@ def detect_corrective_wave(df, lookback=50):
         })
     return out
 
-def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_levels=None, corrective=None, liquidity=None):
+def detect_rectangle_pattern(df, lookback=36, tol_pct=0.35):
+    """
+    مستطیل ادامه (Bullish/Bearish Rectangle):
+    سقف و کف تقریباً موازی + نوسان داخل رنج + شکست احتمالی.
+    تارگت اندازه‌گیری = ارتفاع رنج.
+    """
+    out = {
+        "ok": False, "direction": None, "state": None,  # forming | breakout_up | breakout_down
+        "ceil": None, "floor": None, "height": None, "target": None,
+        "retest": False, "note": None,
+    }
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback)
+    highs = sub["high"].values
+    lows = sub["low"].values
+    closes = sub["close"].values
+    # خوشه‌های سقف/کف
+    h_sorted = np.sort(highs)
+    l_sorted = np.sort(lows)
+    # میانگین چند سقف بالا و کف پایین
+    ceil = float(np.mean(h_sorted[-max(3, len(h_sorted)//5):]))
+    floor = float(np.mean(l_sorted[:max(3, len(l_sorted)//5)]))
+    height = ceil - floor
+    if height <= 0 or floor <= 0:
+        return out
+    # تلورانس: نوسان باید عمدتاً داخل رنج باشد
+    inside = sum(1 for i in range(len(closes)) if floor * (1 - tol_pct/100) <= closes[i] <= ceil * (1 + tol_pct/100))
+    if inside / len(closes) < 0.7:
+        return out
+    # سقف و کف نباید بیش از حد شیب‌دار باشند
+    if (max(highs) - min(highs[-len(highs)//2:])) / ceil * 100 > 2.5 and (max(highs) - ceil) / height > 0.5:
+        # هنوز ممکن است مستطیل باشد
+        pass
+    price = float(closes[-1])
+    atr = float(calc_atr(df).iloc[-1] or height * 0.2)
+    out["ceil"] = ceil
+    out["floor"] = floor
+    out["height"] = height
+    out["ok"] = True
+    # وضعیت شکست
+    if price > ceil + atr * 0.15:
+        out["state"] = "breakout_up"
+        out["direction"] = "bullish"
+        out["target"] = ceil + height
+        # ریتست: آیا بعد از شکست به سقف برگشته؟
+        recent = closes[-5:]
+        if any(c <= ceil * 1.002 for c in recent[:-1]) and price >= ceil:
+            out["retest"] = True
+        out["note"] = f"مستطیل صعودی — شکست سقف | تارگت≈{pfmt(out['target'])}"
+    elif price < floor - atr * 0.15:
+        out["state"] = "breakout_down"
+        out["direction"] = "bearish"
+        out["target"] = floor - height
+        recent = closes[-5:]
+        if any(c >= floor * 0.998 for c in recent[:-1]) and price <= floor:
+            out["retest"] = True
+        out["note"] = f"مستطیل نزولی — شکست کف | تارگت≈{pfmt(out['target'])}"
+    else:
+        out["state"] = "forming"
+        out["direction"] = "range"
+        out["note"] = f"مستطیل در حال تشکیل | سقف {pfmt(ceil)} کف {pfmt(floor)}"
+    return out
+
+def detect_wick_rejection(df, lookback=12, min_wicks=2):
+    """
+    Wick Rejection: چند شادو بلند روی حمایت/مقاومت بدون کلوز فراتر از سطح.
+    """
+    out = {"ok": False, "side": None, "level": None, "count": 0, "note": None}
+    if df is None or len(df) < lookback + 2:
+        return out
+    sub = df.tail(lookback)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    support = float(sub["low"].min())
+    resist = float(sub["high"].max())
+    bull_wicks = 0
+    bear_wicks = 0
+    for i in range(len(sub)):
+        o, h, l, c = float(sub["open"].iloc[i]), float(sub["high"].iloc[i]), float(sub["low"].iloc[i]), float(sub["close"].iloc[i])
+        body = abs(c - o) or atr * 0.01
+        lower_wick = min(o, c) - l
+        upper_wick = h - max(o, c)
+        # شادو پایین بلند نزدیک حمایت + کلوز بالای حمایت
+        if lower_wick >= atr * 0.45 and lower_wick >= body * 1.2 and l <= support + atr * 0.25 and c > support:
+            bull_wicks += 1
+        if upper_wick >= atr * 0.45 and upper_wick >= body * 1.2 and h >= resist - atr * 0.25 and c < resist:
+            bear_wicks += 1
+    if bull_wicks >= min_wicks:
+        out.update({
+            "ok": True, "side": "bullish", "level": support, "count": bull_wicks,
+            "note": f"Wick Rejection صعودی ×{bull_wicks} روی حمایت {pfmt(support)}",
+        })
+    elif bear_wicks >= min_wicks:
+        out.update({
+            "ok": True, "side": "bearish", "level": resist, "count": bear_wicks,
+            "note": f"Wick Rejection نزولی ×{bear_wicks} روی مقاومت {pfmt(resist)}",
+        })
+    return out
+
+def detect_demand_supply_zones(df, lookback=40):
+    """
+    Demand1 / Demand2 ساده: پایه قبل از حرکت قوی + گپ (FVG) بعد از ایمپالس.
+    """
+    zones = []
+    if df is None or len(df) < lookback:
+        return zones
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return zones
+    for i in range(2, len(sub) - 2):
+        o, h, l, c = [float(sub[x].iloc[i]) for x in ("open", "high", "low", "close")]
+        body = abs(c - o)
+        rng = h - l
+        if rng <= 0 or body < atr * 0.7:
+            continue
+        # Demand: کندل صعودی قوی و بعد از آن قیمت بالاتر مانده
+        if c > o and body / rng >= 0.55:
+            if float(sub["low"].iloc[i + 1: i + 3].min()) >= l * 0.998:
+                zones.append({"type": "demand", "low": l, "high": max(o, c), "index": i})
+        # Supply: کندل نزولی قوی
+        if c < o and body / rng >= 0.55:
+            if float(sub["high"].iloc[i + 1: i + 3].max()) <= h * 1.002:
+                zones.append({"type": "supply", "low": min(o, c), "high": h, "index": i})
+    # FVG ساده (گپ سه کندلی)
+    for i in range(1, len(sub) - 1):
+        h0 = float(sub["high"].iloc[i - 1])
+        l0 = float(sub["low"].iloc[i - 1])
+        h2 = float(sub["high"].iloc[i + 1])
+        l2 = float(sub["low"].iloc[i + 1])
+        # Bullish FVG: low[i+1] > high[i-1]
+        if l2 > h0 and (l2 - h0) >= atr * 0.15:
+            zones.append({"type": "fvg_bull", "low": h0, "high": l2, "index": i})
+        if h2 < l0 and (l0 - h2) >= atr * 0.15:
+            zones.append({"type": "fvg_bear", "low": h2, "high": l0, "index": i})
+    return zones[-5:]
+
+def detect_wyckoff_phase(df, lookback=50):
+    """
+    برچسب فاز وایکوف ساده: Accumulation / Markup / Distribution / Markdown / Re-*.
+    """
+    out = {"phase": None, "note": None, "ok": False}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback)
+    closes = sub["close"].values
+    price = float(closes[-1])
+    mid = float(np.mean(closes))
+    hi = float(sub["high"].max())
+    lo = float(sub["low"].min())
+    span = hi - lo
+    if span <= 0:
+        return out
+    pos = (price - lo) / span  # 0=کف 1=سقف
+    # شیب تقریبی
+    s = closes[-min(15, len(closes)):]
+    slope = (s[-1] - s[0]) / s[0] * 100 if s[0] else 0
+    atr_pct = float(calc_atr(df).iloc[-1] or 0) / price * 100 if price else 0
+    # رنج فشرده در کف → انباشت
+    if pos < 0.35 and abs(slope) < 1.2 and atr_pct < 2.0:
+        out.update({"phase": "accumulation", "note": "فاز انباشت (Accumulation) نزدیک کف", "ok": True})
+    elif pos > 0.65 and abs(slope) < 1.2 and atr_pct < 2.0:
+        out.update({"phase": "distribution", "note": "فاز توزیع (Distribution) نزدیک سقف", "ok": True})
+    elif slope >= 1.5 and pos > 0.4:
+        if abs(slope) < 3 and atr_pct < 1.8:
+            out.update({"phase": "re_accumulation", "note": "باز‌انباشت در روند صعودی (Re-accumulation)", "ok": True})
+        else:
+            out.update({"phase": "markup", "note": "فاز صعود (Markup)", "ok": True})
+    elif slope <= -1.5 and pos < 0.6:
+        if abs(slope) < 3 and atr_pct < 1.8:
+            out.update({"phase": "re_distribution", "note": "باز‌توزیع در روند نزولی (Re-distribution)", "ok": True})
+        else:
+            out.update({"phase": "markdown", "note": "فاز نزول (Markdown)", "ok": True})
+    else:
+        out.update({"phase": "transition", "note": "فاز انتقالی / نامشخص", "ok": False})
+    return out
+
+def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_levels=None, corrective=None, liquidity=None,
+                        rectangle=None, wick_rej=None, demand_zones=None, wyckoff=None):
     lines = ["📐 <b>سطوح پیش‌رو (۴H بسته‌شده)</b>"]
     last = df.iloc[-1]
     for name, key in [("SMA20", "sma20"), ("SMA50", "sma50"), ("SMA200", "sma200"),
@@ -1411,6 +1591,33 @@ def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_
             lines.append(f"• عمق تقریبی: <code>{corrective['depth_pct']}%</code>")
         if corrective.get("note"):
             lines.append(f"• {esc(corrective['note'])}")
+    # مستطیل ادامه
+    if rectangle and rectangle.get("ok"):
+        lines.append(f"\n▭ <b>مستطیل</b>: {esc(rectangle.get('state'))}")
+        if rectangle.get("ceil") is not None:
+            lines.append(f"• سقف <code>{pfmt(rectangle['ceil'])}</code> | کف <code>{pfmt(rectangle['floor'])}</code>")
+        if rectangle.get("target") is not None:
+            lines.append(f"• تارگت اندازه‌گیری: <code>{pfmt(rectangle['target'])}</code>")
+        if rectangle.get("retest"):
+            lines.append("• ریتست سقف/کف شکسته تأیید شد")
+        if rectangle.get("note"):
+            lines.append(f"• {esc(rectangle['note'])}")
+    # Wick Rejection
+    if wick_rej and wick_rej.get("ok"):
+        lines.append(f"\n🕯️ <b>Wick Rejection</b>: {esc(wick_rej.get('note'))}")
+    # Demand / FVG
+    if demand_zones:
+        dem = [z for z in demand_zones if z.get("type") in ("demand", "fvg_bull")][-2:]
+        sup = [z for z in demand_zones if z.get("type") in ("supply", "fvg_bear")][-2:]
+        if dem or sup:
+            lines.append("\n📦 <b>Demand / Supply / FVG</b>")
+            for z in dem:
+                lines.append(f"• {esc(z['type'])}: <code>{pfmt(z['low'])}</code>–<code>{pfmt(z['high'])}</code>")
+            for z in sup:
+                lines.append(f"• {esc(z['type'])}: <code>{pfmt(z['low'])}</code>–<code>{pfmt(z['high'])}</code>")
+    # Wyckoff
+    if wyckoff and wyckoff.get("ok"):
+        lines.append(f"\n🏗 <b>وایکوف</b>: {esc(wyckoff.get('note'))}")
     return "\n".join(lines)
 
 def classify_market_regime(df):
@@ -2554,13 +2761,17 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         is_alt = symbol not in ("BTCUSDT", "BTCUSD", "BTC")
         btc_bias = get_btc_structure_bias() if is_alt else None
 
-        # Stop Hunt + Equal levels + هارمونیک + موج اصلاحی + BSL/SSL
+        # Stop Hunt + Equal + هارمونیک + اصلاحی + BSL/SSL + مستطیل + Wick + Demand + Wyckoff
         stop_hunt = detect_stop_hunt(df_4h, lookback=28)
         eq_levels = detect_equal_levels(df_4h, lookback=40, tol_pct=0.12)
         harmonic = detect_harmonic_confluence(df_4h, lookback=60)
         corrective = detect_corrective_wave(df_4h, lookback=50)
         df_1d_liq = fetch_klines(symbol, "1d", 30)
         liquidity = detect_liquidity_map(df_4h, df_1d=df_1d_liq, lookback=40)
+        rectangle = detect_rectangle_pattern(df_4h, lookback=36)
+        wick_rej = detect_wick_rejection(df_4h, lookback=12)
+        demand_zones = detect_demand_supply_zones(df_4h, lookback=40)
+        wyckoff = detect_wyckoff_phase(df_4h, lookback=50)
 
         rets = np.diff(np.log(df_4h["close"].values[-80:]))
         mu, sigma = float(np.mean(rets)), float(np.std(rets))
@@ -2585,6 +2796,43 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 reasons.append(f"BSL پیش‌رو: {pfmt(liquidity['nearest_bsl'])}")
             if liquidity.get("nearest_ssl"):
                 reasons.append(f"SSL پیش‌رو: {pfmt(liquidity['nearest_ssl'])}")
+        # مستطیل ادامه
+        if rectangle and rectangle.get("ok"):
+            if rectangle.get("state") == "breakout_up" and higher == "صعودی":
+                score = min(100, score + 5)
+                reasons.append(rectangle.get("note") or "شکست مستطیل صعودی")
+                if rectangle.get("retest"):
+                    score = min(100, score + 2)
+                    reasons.append("ریتست مستطیل تأیید شد")
+            elif rectangle.get("state") == "breakout_down" and higher == "نزولی":
+                score = min(100, score + 5)
+                reasons.append(rectangle.get("note") or "شکست مستطیل نزولی")
+                if rectangle.get("retest"):
+                    score = min(100, score + 2)
+                    reasons.append("ریتست مستطیل تأیید شد")
+            elif rectangle.get("state") == "forming":
+                reasons.append(rectangle.get("note") or "مستطیل در حال تشکیل")
+        # Wick Rejection
+        if wick_rej and wick_rej.get("ok"):
+            if wick_rej.get("side") == "bullish" and higher == "صعودی":
+                score = min(100, score + 4)
+                reasons.append(wick_rej.get("note"))
+            elif wick_rej.get("side") == "bearish" and higher == "نزولی":
+                score = min(100, score + 4)
+                reasons.append(wick_rej.get("note"))
+            else:
+                reasons.append(wick_rej.get("note") or "Wick Rejection")
+        # Wyckoff
+        if wyckoff and wyckoff.get("ok"):
+            ph = wyckoff.get("phase")
+            if ph in ("accumulation", "re_accumulation", "markup") and higher == "صعودی":
+                score = min(100, score + 3)
+                reasons.append(wyckoff.get("note"))
+            elif ph in ("distribution", "re_distribution", "markdown") and higher == "نزولی":
+                score = min(100, score + 3)
+                reasons.append(wyckoff.get("note"))
+            else:
+                reasons.append(wyckoff.get("note") or ph)
 
         onchain = None
         if symbol in ("BTCUSDT", "BTCUSD", "BTC"):
@@ -2789,6 +3037,8 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 signal_price, df_4h, fibs, geo,
                 stop_hunt=stop_hunt, harmonic=harmonic, eq_levels=eq_levels,
                 corrective=corrective, liquidity=liquidity,
+                rectangle=rectangle, wick_rej=wick_rej,
+                demand_zones=demand_zones, wyckoff=wyckoff,
             )
         )
         if is_strong and pb_zone:
