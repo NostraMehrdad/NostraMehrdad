@@ -21,9 +21,10 @@ from matplotlib.patches import Rectangle
 from matplotlib.gridspec import GridSpec
 
 from flask import Flask
-from telegram import Update, Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, Bot, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import (
-    ApplicationBuilder, CommandHandler, ContextTypes, CallbackQueryHandler
+    ApplicationBuilder, CommandHandler, ContextTypes, CallbackQueryHandler,
+    MessageHandler, filters,
 )
 
 try:
@@ -84,6 +85,15 @@ SIGNAL_LOCK_HOURS = 3
 CAPTION_MAX = 1000
 MIN_RR = 1.5
 PRE_ALERT_COOLDOWN_MIN = 45
+# اسکالپ — سلسله‌مراتب Analysis→Entry برای همه سشن‌ها
+SCALP_TF_ALLOWED = ("5m", "15m", "30m")
+SCALP_HTF_MAP = {
+    "5m":  {"primary": "1h", "filters": ["1h", "4h"], "label": "تحلیل ۱H (+۴H)"},
+    "15m": {"primary": "4h", "filters": ["4h"],       "label": "تحلیل ۴H"},
+    "30m": {"primary": "4h", "filters": ["4h", "1h"], "label": "تحلیل ۴H (+۱H)"},
+}
+SCALP_LOCK_MINUTES = 75
+SCALP_MIN_SCORE = 68
 
 NDS_INTERVALS = [
     ("15m", "۱۵ دقیقه"), ("2h", "۲ ساعت"), ("4h", "۴ ساعت"),
@@ -1620,6 +1630,27 @@ def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_
         lines.append(f"\n🏗 <b>وایکوف</b>: {esc(wyckoff.get('note'))}")
     return "\n".join(lines)
 
+def format_monte_carlo_block(price, mean_path, sims, tf_label="۴H"):
+    """متن پیش‌بینی مونت‌کارلو برای پاسخ ربات."""
+    if mean_path is None or len(mean_path) == 0 or price is None:
+        return "🎲 <b>مونت‌کارلو</b>\n• داده کافی نیست"
+    try:
+        final = float(mean_path[-1])
+        move = (final - price) / price * 100
+        finals = [float(s[-1]) for s in sims] if sims is not None and len(sims) else [final]
+        p25 = float(np.percentile(finals, 25))
+        p75 = float(np.percentile(finals, 75))
+        direction = "صعودی محتمل" if move > 0.05 else "نزولی محتمل" if move < -0.05 else "خنثی/رنج"
+        return (
+            f"🎲 <b>مونت‌کارلو</b> (افق کوتاه {esc(tf_label)})\n"
+            f"• مسیر میانگین: <code>{pfmt(final)}</code> ({move:+.2f}%)\n"
+            f"• بازه محتمل ۲۵–۷۵٪: <code>{pfmt(p25)}</code> – <code>{pfmt(p75)}</code>\n"
+            f"• بایاس مسیر: <b>{direction}</b>\n"
+            f"• فقط راهنماست؛ سیگنال از NDS + هم‌راستایی می‌آید."
+        )
+    except Exception:
+        return "🎲 <b>مونت‌کارلو</b>\n• محاسبه ناموفق"
+
 def classify_market_regime(df):
     if df is None or len(df) < 30:
         return {"regime": "نامشخص", "atr_pct": None, "vol_ratio": 1.0}
@@ -2258,11 +2289,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🤖 <b>𓄂 ηοsτrαμεhrδαδ𓆃 | Kronos Stable</b>\n\n"
         f"🕒 سشن: <b>{esc(sess['name'])}</b> (UTC {sess['utc_hour']:02d})\n\n"
         "⛔ ورود خودکار هرگز انجام نمی‌شود.\n"
-        "سیگنال فقط پس از بسته شدن کندل ۴H.\n"
-        "🔔 Pre-Alert + نوتیف منطقه پولبک + نمودار جداگانه Entry.\n"
+        "سیگنال سوئینگ: بعد از بسته شدن کندل ۴H.\n"
+        "⚡ اسکالپ: <code>/scalp</code> روی ۵m / ۱۵m / ۳۰m با فیلتر HTF.\n"
+        "🔔 Pre-Alert + پولبک + نمودار Entry + مونت‌کارلو.\n"
         f"جفت‌های پیش‌فرض: <code>{DEFAULT_SYMBOLS[0]}</code> و <code>{DEFAULT_SYMBOLS[1]}</code>\n"
         "ثبت فقط با <code>/confirm</code>.\n\n"
-        "<code>/predict</code> <code>/nds</code> <code>/onchain</code> <code>/market</code>\n"
+        "<code>/predict</code> <code>/scalp</code> <code>/nds</code> <code>/onchain</code> <code>/market</code>\n"
         "<code>/confirm</code> <code>/position</code> <code>/close</code>\n"
         "<code>/alert</code> <code>/watch</code> <code>/log</code> <code>/performance</code>\n"
         "<code>/buy</code> <code>/status</code> <code>/tools</code>",
@@ -3075,6 +3107,13 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             )
         await update.message.reply_text(detail2, parse_mode="HTML")
 
+        # مونت‌کارلو در متن پاسخ
+        try:
+            mc_txt = format_monte_carlo_block(signal_price, mean_path, sims, tf_label="۴–۸H روی ۴H")
+            await update.message.reply_text(mc_txt, parse_mode="HTML")
+        except Exception:
+            pass
+
         reason_text = "📌 <b>دلیل</b>\n" + "\n".join([f"• {esc(r)}" for r in reasons[:12]])
         reason_text += "\n\n⚠️ <b>ریسک</b>\n" + ("\n".join([f"• {esc(r)}" for r in risks[:10]]) if risks else "• —")
         await update.message.reply_text(reason_text, parse_mode="HTML")
@@ -3106,6 +3145,433 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
     except Exception as e:
         await status.edit_text(f"❌ {esc(str(e)[:120])}")
 
+# ===================== SCALP (کوتاه‌مدت 5m/15m/30m) =====================
+def normalize_scalp_tf(raw: str) -> str | None:
+    if not raw:
+        return None
+    t = raw.strip().lower().replace(" ", "")
+    aliases = {
+        "5": "5m", "5m": "5m", "5min": "5m", "۵": "5m", "۵م": "5m",
+        "15": "15m", "15m": "15m", "15min": "15m", "۱۵": "15m", "۱۵م": "15m",
+        "30": "30m", "30m": "30m", "30min": "30m", "۳۰": "30m", "۳۰م": "30m",
+    }
+    return aliases.get(t)
+
+async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """فرمان اسکالپ: جفت + TF در [5m,15m,30m]"""
+    if not is_private(update):
+        return
+    uid = update.effective_user.id
+    if not check_rate(uid):
+        await update.message.reply_text("⏳ صبر کنید.")
+        return
+    if not is_subscribed(uid) and not is_admin(uid):
+        await update.message.reply_text("❌ دسترسی ندارید. /buy")
+        return
+    args = context.args or []
+    symbol = None
+    tf = None
+    if len(args) >= 1:
+        symbol = args[0].upper().replace("/", "").replace("-", "")
+        if not symbol.endswith("USDT") and not symbol.endswith("USD"):
+            symbol = symbol + "USDT"
+    if len(args) >= 2:
+        tf = normalize_scalp_tf(args[1])
+    if symbol and tf in SCALP_TF_ALLOWED:
+        context.user_data.pop("scalp_wait_symbol", None)
+        context.user_data.pop("scalp_wait_tf", None)
+        await _run_scalp(update, uid, symbol, tf)
+        return
+    # پرسش تعاملی
+    if not symbol:
+        context.user_data["scalp_wait_symbol"] = True
+        context.user_data.pop("scalp_wait_tf", None)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("BTCUSDT", callback_data="scalp_sym:BTCUSDT"),
+             InlineKeyboardButton("QNTUSDT", callback_data="scalp_sym:QNTUSDT")],
+        ])
+        await update.message.reply_text(
+            "⚡ <b>اسکالپ کوتاه‌مدت</b>\n"
+            "جفت‌ارز را بفرست (مثلاً <code>BTCUSDT</code>)\n"
+            "یا از دکمه‌ها انتخاب کن:\n\n"
+            "سلسله‌مراتب ورود:\n"
+            "• ۵m ← تحلیل ۱H (+۴H)\n"
+            "• ۱۵m ← تحلیل ۴H\n"
+            "• ۳۰m ← تحلیل ۴H (+۱H)\n"
+            "⛔ ورود خودکار نیست.",
+            parse_mode="HTML", reply_markup=kb,
+        )
+        return
+    # symbol هست، TF نیست
+    context.user_data["scalp_symbol"] = symbol
+    context.user_data["scalp_wait_tf"] = True
+    context.user_data.pop("scalp_wait_symbol", None)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("5m", callback_data=f"scalp_tf:{symbol}:5m"),
+         InlineKeyboardButton("15m", callback_data=f"scalp_tf:{symbol}:15m"),
+         InlineKeyboardButton("30m", callback_data=f"scalp_tf:{symbol}:30m")],
+    ])
+    await update.message.reply_text(
+        f"جفت: <code>{esc(symbol)}</code>\nتایم‌فریم ورود را انتخاب کن:",
+        parse_mode="HTML", reply_markup=kb,
+    )
+
+async def scalp_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """پاسخ متنی وقتی منتظر جفت یا TF هستیم."""
+    if not is_private(update) or not update.message or not update.message.text:
+        return
+    uid = update.effective_user.id
+    text = update.message.text.strip()
+    if context.user_data.get("scalp_wait_symbol"):
+        symbol = text.upper().replace("/", "").replace("-", "")
+        if not symbol.endswith("USDT") and not symbol.endswith("USD"):
+            symbol = symbol + "USDT"
+        if len(symbol) < 5:
+            await update.message.reply_text("جفت نامعتبر. مثال: BTCUSDT")
+            return
+        context.user_data["scalp_wait_symbol"] = False
+        context.user_data["scalp_symbol"] = symbol
+        context.user_data["scalp_wait_tf"] = True
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("5m", callback_data=f"scalp_tf:{symbol}:5m"),
+             InlineKeyboardButton("15m", callback_data=f"scalp_tf:{symbol}:15m"),
+             InlineKeyboardButton("30m", callback_data=f"scalp_tf:{symbol}:30m")],
+        ])
+        await update.message.reply_text(
+            f"جفت: <code>{esc(symbol)}</code>\nتایم‌فریم ورود را انتخاب کن:",
+            parse_mode="HTML", reply_markup=kb,
+        )
+        return
+    if context.user_data.get("scalp_wait_tf"):
+        tf = normalize_scalp_tf(text)
+        symbol = context.user_data.get("scalp_symbol")
+        if tf not in SCALP_TF_ALLOWED or not symbol:
+            await update.message.reply_text("TF باید 5m یا 15m یا 30m باشد.")
+            return
+        context.user_data.pop("scalp_wait_tf", None)
+        context.user_data.pop("scalp_symbol", None)
+        await _run_scalp(update, uid, symbol, tf)
+        return
+
+async def scalp_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = update.effective_user.id
+    data = q.data or ""
+    if data.startswith("scalp_sym:"):
+        symbol = data.split(":", 1)[1]
+        context.user_data["scalp_symbol"] = symbol
+        context.user_data["scalp_wait_tf"] = True
+        context.user_data.pop("scalp_wait_symbol", None)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("5m", callback_data=f"scalp_tf:{symbol}:5m"),
+             InlineKeyboardButton("15m", callback_data=f"scalp_tf:{symbol}:15m"),
+             InlineKeyboardButton("30m", callback_data=f"scalp_tf:{symbol}:30m")],
+        ])
+        await q.edit_message_text(
+            f"جفت: <code>{esc(symbol)}</code>\nتایم‌فریم ورود را انتخاب کن:",
+            parse_mode="HTML", reply_markup=kb,
+        )
+        return
+    if data.startswith("scalp_tf:"):
+        parts = data.split(":")
+        if len(parts) >= 3:
+            symbol, tf = parts[1], parts[2]
+            context.user_data.pop("scalp_wait_tf", None)
+            context.user_data.pop("scalp_symbol", None)
+            # پیام موقت
+            try:
+                await q.edit_message_text(f"⏳ اسکالپ {esc(symbol)} | {esc(tf)} ...")
+            except Exception:
+                pass
+            # ساخت Update-like برای reply
+            class _FakeMsg:
+                def __init__(self, message):
+                    self.message = message
+            # از callback message استفاده می‌کنیم
+            fake_update = update
+            await _run_scalp(fake_update, uid, symbol, tf, from_callback=True)
+        return
+
+async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callback: bool = False):
+    """تحلیل کوتاه‌مدت روی TF ورود با فیلتر HTF طبق جدول Analysis→Entry."""
+    msg = update.effective_message
+    if msg is None:
+        return
+    status = await msg.reply_text(f"⏳ اسکالپ <code>{esc(symbol)}</code> | {esc(tf)} ...", parse_mode="HTML")
+    try:
+        if tf not in SCALP_TF_ALLOWED:
+            await status.edit_text("❌ فقط 5m / 15m / 30m")
+            return
+        htf_cfg = SCALP_HTF_MAP[tf]
+        session = get_market_session()
+        margin, lev = 5.0, 8.0
+
+        multi = get_multi_exchange_prices(symbol)
+        price = multi.get("consensus") or multi.get("binance")
+        if not price:
+            await status.edit_text("❌ قیمت دریافت نشد.")
+            return
+        price = float(price)
+
+        # داده LTF (ورود) — فقط کندل بسته‌شده
+        df_raw = fetch_klines(symbol, tf, 180)
+        if df_raw is None or len(df_raw) < 60:
+            await status.edit_text("❌ داده کافی برای این TF نیست.")
+            return
+        df = closed_klines(df_raw)
+        if df is None or len(df) < 50:
+            await status.edit_text("❌ کندل بسته‌شده کافی نیست.")
+            return
+        df = add_indicators(df)
+        signal_price = float(df["close"].iloc[-1])
+        candle_close_ts = str(df.index[-1]) if hasattr(df.index[-1], "isoformat") else str(df.iloc[-1].name)
+
+        # HTF filters
+        htf_biases = {}
+        primary_bias = "خنثی"
+        for htf in htf_cfg["filters"]:
+            d_htf = fetch_klines(symbol, htf, 120)
+            d_c = closed_klines(d_htf) if d_htf is not None else None
+            if d_c is not None and len(d_c) >= 40:
+                g = analyze_nds_official(d_c, price=float(d_c["close"].iloc[-1]))
+                htf_biases[htf] = g.get("bias") or "خنثی"
+                if htf == htf_cfg["primary"]:
+                    primary_bias = htf_biases[htf]
+            else:
+                htf_biases[htf] = "—"
+
+        # تحلیل LTF
+        geo = analyze_nds_official(df, price=signal_price)
+        rsi = float(df["rsi"].iloc[-1]) if "rsi" in df.columns else 50.0
+        atr = float(calc_atr(df).iloc[-1] or signal_price * 0.005)
+        vol_ratio = float(df["volume"].iloc[-1] / df["volume"].tail(20).mean()) if df["volume"].tail(20).mean() > 0 else 1.0
+        macd_hist = float(df["macd_hist"].iloc[-1]) if "macd_hist" in df.columns else None
+        funding_info = get_funding_info(symbol)
+        funding = funding_info.get("rate")
+        regime_info = classify_market_regime(df)
+        stop_hunt = detect_stop_hunt(df, lookback=24)
+        eq_levels = detect_equal_levels(df, lookback=36, tol_pct=0.15)
+        harmonic = detect_harmonic_confluence(df, lookback=50)
+        corrective = detect_corrective_wave(df, lookback=40)
+        liquidity = detect_liquidity_map(df, df_1d=None, lookback=36)
+        rectangle = detect_rectangle_pattern(df, lookback=30)
+        wick_rej = detect_wick_rejection(df, lookback=10)
+        demand_zones = detect_demand_supply_zones(df, lookback=36)
+        wyckoff = detect_wyckoff_phase(df, lookback=40)
+        fibs = calc_fib(df)
+        obs = detect_order_blocks(df)
+
+        # امتیاز پایه + هم‌راستایی HTF
+        multi_nds = {tf: geo}
+        for k, v in htf_biases.items():
+            multi_nds[k] = {"bias": v}
+        tf_align = {"bull": sum(1 for b in htf_biases.values() if b == "صعودی"),
+                    "bear": sum(1 for b in htf_biases.values() if b == "نزولی"),
+                    "higher_bias": primary_bias}
+        score, reasons, risks, higher = calculate_signal_score(
+            multi_nds, rsi, funding, vol_ratio, geo.get("bias"),
+            macd_hist, geo, regime_info, tf_align, None, symbol not in ("BTCUSDT", "BTC"), session,
+            stop_hunt=stop_hunt, harmonic=harmonic, corrective=corrective,
+        )
+        # فیلتر اجباری HTF برای اسکالپ
+        htf_aligned = primary_bias in ("صعودی", "نزولی") and (
+            (primary_bias == "صعودی" and geo.get("bias") == "صعودی") or
+            (primary_bias == "نزولی" and geo.get("bias") == "نزولی")
+        )
+        if not htf_aligned:
+            risks.append(f"عدم هم‌راستایی با {htf_cfg['label']}: LTF={geo.get('bias')} | HTF={primary_bias}")
+            score = min(score, SCALP_MIN_SCORE - 1)
+
+        # سشن ضعیف → آستانه بالاتر
+        min_score_now = SCALP_MIN_SCORE
+        if session.get("quality") == "low":
+            min_score_now = SCALP_MIN_SCORE + 6
+            risks.append(f"سشن {session['name']} ضعیف — آستانه سخت‌تر")
+        elif session.get("quality") == "medium":
+            min_score_now = SCALP_MIN_SCORE + 3
+
+        # مونت‌کارلو افق کوتاه (چند کندل همان TF)
+        horizon = 6 if tf == "5m" else 5 if tf == "15m" else 4
+        rets = np.diff(np.log(df["close"].values[-80:]))
+        mu, sigma = float(np.mean(rets)), float(np.std(rets))
+        if not np.isfinite(mu):
+            mu = 0.0
+        if not np.isfinite(sigma) or sigma <= 0:
+            sigma = 0.001
+        rng = np.random.default_rng(int(abs(signal_price) * 100) % 10_000_007)
+        sims = np.array([signal_price * np.exp(np.cumsum(rng.normal(mu, sigma, horizon))) for _ in range(28)])
+        mean_path = np.mean(sims, axis=0)
+
+        open_pos = get_open_position(uid)
+        direction, signal, is_strong = None, "⚪️ صبر (اسکالپ)", False
+        entry = sl = tp = None
+        if not open_pos and score >= min_score_now and geo.get("trade_allowed") and htf_aligned:
+            if primary_bias == "صعودی" and geo.get("bias") == "صعودی":
+                direction, signal, is_strong = "LONG", "🟢 LONG اسکالپ", True
+            elif primary_bias == "نزولی" and geo.get("bias") == "نزولی":
+                direction, signal, is_strong = "SHORT", "🔴 SHORT اسکالپ", True
+
+        if direction:
+            if abs(price) >= 100:
+                entry = round(signal_price, 1)
+            elif abs(price) >= 10:
+                entry = round(signal_price, 2)
+            else:
+                entry = round(signal_price, 4)
+            hunt_ext = None
+            if stop_hunt and stop_hunt.get("ok"):
+                if direction == "LONG" and stop_hunt.get("type") == "bullish_sweep":
+                    hunt_ext = stop_hunt.get("extreme")
+                elif direction == "SHORT" and stop_hunt.get("type") == "bearish_sweep":
+                    hunt_ext = stop_hunt.get("extreme")
+            # تارگت مستطیل اگر هم‌راستا
+            tp_hint = geo.get("tp_hint")
+            if rectangle and rectangle.get("ok") and rectangle.get("target"):
+                if direction == "LONG" and rectangle.get("direction") == "bullish":
+                    tp_hint = rectangle["target"]
+                elif direction == "SHORT" and rectangle.get("direction") == "bearish":
+                    tp_hint = rectangle["target"]
+            sl, tp = calculate_dollar_sl_tp(
+                entry, direction, atr, margin, lev, RISK_PER_TRADE,
+                structure_low=geo.get("last_low"), structure_high=geo.get("last_high"),
+                sl_hint=geo.get("sl_hint"), tp_hint=tp_hint, min_rr=MIN_RR,
+                hunt_extreme=hunt_ext,
+            )
+            # قفل کوتاه اسکالپ
+            set_signal_lock(uid, symbol, direction, entry, sl, tp, score,
+                            f"SCALP {tf}", session["name"], candle_close_ts)
+        else:
+            entry = round(signal_price, 4 if abs(signal_price) < 10 else 2 if abs(signal_price) < 100 else 1)
+            sl = round(signal_price - atr * 1.4, 4 if abs(signal_price) < 10 else 2)
+            tp = round(signal_price + atr * 1.4 * MIN_RR, 4 if abs(signal_price) < 10 else 2)
+
+        risk_usd = abs(entry - sl) / entry * margin * lev if entry and sl else 0
+        reward_usd = abs(tp - entry) / entry * margin * lev if entry and tp else 0
+        rr = reward_usd / risk_usd if risk_usd > 0 else 0
+
+        # نمودار
+        buf = create_pro_chart(
+            df, f"{symbol} | SCALP {tf} closed | HTF {primary_bias}",
+            fibs=fibs,
+            entry=entry if is_strong else None,
+            sl=sl if is_strong else None,
+            tp=tp if is_strong else None,
+            sims=sims, mean_path=mean_path,
+            level_864=geo.get("level_864"),
+            max_bars=90,
+        )
+        q = "🟢" if session["quality"] == "high" else "🟡" if session["quality"] == "medium" else "🔴"
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        caption = clip_caption(
+            f"⚡ <b>SCALP {esc(symbol)}</b> | {esc(tf)} | {now_utc}\n"
+            f"{q} {esc(session['name'])} | close <code>{pfmt(signal_price)}</code>\n"
+            f"سیگنال: <b>{signal}</b> | امتیاز <code>{score}</code>/{min_score_now}\n"
+            f"HTF: {esc(htf_cfg['label'])} → <b>{esc(primary_bias)}</b>\n"
+            f"{'ورود '+pfmt(entry)+' | SL '+pfmt(sl)+' | TP '+pfmt(tp) if is_strong else '⛔ ورود مجاز نیست'}"
+        )
+        await msg.reply_photo(photo=buf, caption=caption, parse_mode="HTML")
+
+        if is_strong and direction:
+            try:
+                entry_buf = create_entry_signal_chart(
+                    df, symbol, direction, entry, sl, tp,
+                    fibs=fibs, level_864=geo.get("level_864"), max_bars=70,
+                )
+                await msg.reply_photo(
+                    photo=entry_buf,
+                    caption=clip_caption(
+                        f"🎯 <b>Entry اسکالپ | {esc(symbol)} | {esc(tf)}</b>\n"
+                        f"{'🟢 LONG' if direction == 'LONG' else '🔴 SHORT'}\n"
+                        f"ENTRY <code>{pfmt(entry)}</code> | SL <code>{pfmt(sl)}</code> | TP <code>{pfmt(tp)}</code>\n"
+                        f"R:R 1:{rr:.1f} | ⛔ سفارش خودکار نیست"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                print("scalp entry chart:", e)
+
+        detail1 = (
+            f"<b>NDS {esc(tf)}</b>\n"
+            f"• مجوز {'✅' if geo.get('trade_allowed') else '❌'} | {esc(geo.get('reason'))}\n"
+            f"• مقاومت <code>{pfmt(geo.get('last_high'))}</code> | حمایت <code>{pfmt(geo.get('last_low'))}</code>\n"
+            f"• HTF {esc(htf_cfg['label'])}: <b>{esc(primary_bias)}</b>\n"
+            + "".join([f"\n• {k}: {esc(v)}" for k, v in htf_biases.items()])
+            + "\n\n"
+            + format_levels_block(
+                signal_price, df, fibs, geo,
+                stop_hunt=stop_hunt, harmonic=harmonic, eq_levels=eq_levels,
+                corrective=corrective, liquidity=liquidity,
+                rectangle=rectangle, wick_rej=wick_rej,
+                demand_zones=demand_zones, wyckoff=wyckoff,
+            )
+        )
+        await msg.reply_text(detail1, parse_mode="HTML")
+
+        detail2 = (
+            f"<b>فیلتر اسکالپ</b>\n"
+            f"• رژیم {esc(regime_info.get('regime'))} | ATR% {regime_info.get('atr_pct')} | Vol {vol_ratio:.2f}x\n"
+            f"• RSI {rsi:.1f} | سشن {esc(session['name'])}\n"
+        )
+        if funding is not None:
+            detail2 += f"• فاندینگ <code>{funding:.4f}%</code>\n"
+        detail2 += f"📡 {format_price_sources(multi)}"
+        await msg.reply_text(detail2, parse_mode="HTML")
+
+        mc_label = {"5m": "~30–60د", "15m": "~1–2س", "30m": "~2–3س"}.get(tf, tf)
+        await msg.reply_text(
+            format_monte_carlo_block(signal_price, mean_path, sims, tf_label=f"{tf} | افق {mc_label}"),
+            parse_mode="HTML",
+        )
+
+        reason_text = "📌 <b>دلیل</b>\n" + "\n".join([f"• {esc(r)}" for r in reasons[:12]])
+        reason_text += "\n\n⚠️ <b>ریسک</b>\n" + ("\n".join([f"• {esc(r)}" for r in risks[:10]]) if risks else "• —")
+        await msg.reply_text(reason_text, parse_mode="HTML")
+
+        # طرح معامله چندسطحی فقط برای سیگنال قطعی
+        if is_strong and direction and not open_pos:
+            invalid_level = sl
+            be_level = entry
+            plan = (
+                f"📑 <b>طرح معامله اسکالپ | {esc(symbol)} | {esc(tf)}</b>\n\n"
+                f"۱) <b>جهت:</b> {signal}\n"
+                f"۲) <b>ورود:</b> <code>{pfmt(entry)}</code>\n"
+                f"   • ترجیح: نزدیک پولبک جزئی / ریتست سطح شکسته\n"
+                f"۳) <b>حد ضرر:</b> <code>{pfmt(sl)}</code>\n"
+                f"   • پشت ساختار / نقدینگی جاروب‌شده\n"
+                f"۴) <b>حد سود:</b> <code>{pfmt(tp)}</code> (حداقل ۱:{MIN_RR})\n"
+                f"۵) <b>ریسک دلاری تقریبی:</b> <code>{risk_usd:.2f}$</code> | سود تقریبی: <code>{reward_usd:.2f}$</code>\n"
+                f"۶) <b>R:R:</b> 1:{rr:.1f}\n\n"
+                f"<b>اما و اگرها</b>\n"
+                f"• اگر کندل بعدی خلاف جهت، پشت <code>{pfmt(invalid_level)}</code> بسته شد → طرح باطل\n"
+                f"• اگر قبل از TP1 ساختار HTF ({esc(primary_bias)}) برگردد → خارج شو / جابه‌جا نکن\n"
+                f"• بعد از رسیدن به ~۱R → پیشنهاد انتقال SL به سربه‌سر (<code>{pfmt(be_level)}</code>)\n"
+                f"• حجم ضعیف یا سشن {esc(session['name'])} اگر quality=low → سایز را نصف کن\n"
+                f"• اسپرد/اسلیپیج XT را در نظر بگیر؛ ورود مارکت عجله‌ای نکن\n\n"
+                f"⛔ ربات سفارش ثبت نمی‌کند. فقط طرح است.\n"
+                f"<code>/confirm</code> فقط برای ژورنال بعد از ورود دستی.\n\n"
+                f"{DISCLAIMER}"
+            )
+            await msg.reply_text(plan, parse_mode="HTML")
+            await msg.reply_text(
+                f"🔔 سیگنال اسکالپ آماده بررسی است.\n"
+                f"{esc(direction)} | {esc(symbol)} | {esc(tf)}\n"
+                f"قفل تقریبی {SCALP_LOCK_MINUTES} دقیقه\n"
+                f"⛔ ورود خودکار نیست.",
+                parse_mode="HTML",
+            )
+        elif open_pos:
+            await msg.reply_text("ℹ️ پوزیشن باز داری — فقط تحلیل اسکالپ.")
+        else:
+            await msg.reply_text(f"⏸ ورود اسکالپ پیشنهادی نیست.\n{DISCLAIMER}", parse_mode="HTML")
+
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        await status.edit_text(f"❌ اسکالپ: {esc(str(e)[:140])}")
+
 def main():
     if not BOT_TOKEN:
         print("BOT_TOKEN missing")
@@ -3117,6 +3583,7 @@ def main():
     for cmd, handler in [
         ("start", start), ("buy", buy), ("status", status_cmd), ("tools", tools), ("news", news_command),
         ("onchain", onchain_command), ("predict", predict_command), ("nds", nds_command), ("market", market_command),
+        ("scalp", scalp_command), ("short", scalp_command),
         ("alert", alert_cmd), ("alerts", alerts_cmd), ("removealert", removealert_cmd),
         ("log", log_trade), ("performance", performance), ("position", position_cmd), ("close", close_cmd),
         ("confirm", confirm_cmd), ("watch", watch_cmd), ("unwatch", unwatch_cmd), ("watchlist", watchlist_cmd),
@@ -3124,7 +3591,9 @@ def main():
     ]:
         application.add_handler(CommandHandler(cmd, handler))
     application.add_handler(CallbackQueryHandler(symbol_callback, pattern=r"^(predict|nds):"))
-    print("Kronos Stable | Entry Chart + Pre-Alert + Pullback | defaults BTC/QNT | no auto-entry")
+    application.add_handler(CallbackQueryHandler(scalp_callback, pattern=r"^scalp_(sym|tf):"))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, scalp_text_handler))
+    print("Kronos Stable | SCALP 5/15/30 + MonteCarlo text + HTF map | no auto-entry")
     application.run_polling()
 
 if __name__ == "__main__":
