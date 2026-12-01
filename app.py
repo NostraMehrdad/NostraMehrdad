@@ -966,6 +966,89 @@ def detect_equal_levels(df, lookback=40, tol_pct=0.12):
         return vals[-n:] if len(vals) > n else vals
     return {"eq_highs": uniq_near(eq_h), "eq_lows": uniq_near(eq_l)}
 
+def detect_liquidity_map(df_4h, df_1d=None, lookback=40):
+    """
+    نقشه نقدینگی ICT:
+    BSL = بالای سقف‌ها (استاپ فروش) | SSL = زیر کف‌ها (استاپ خرید)
+    External = خارج رنج فعلی | Internal = داخل رنج (FVG/OB تقریبی)
+    """
+    out = {
+        "bsl": [], "ssl": [],
+        "external_high": None, "external_low": None,
+        "pdh": None, "pdl": None, "pwh": None, "pwl": None,
+        "nearest_bsl": None, "nearest_ssl": None,
+        "bias_hint": None, "note": None, "ok": False,
+    }
+    if df_4h is None or len(df_4h) < 20:
+        return out
+    price = float(df_4h["close"].iloc[-1])
+    sub = df_4h.tail(lookback)
+    range_high = float(sub["high"].max())
+    range_low = float(sub["low"].min())
+    out["external_high"] = range_high
+    out["external_low"] = range_low
+
+    eq = detect_equal_levels(df_4h, lookback=lookback, tol_pct=0.12)
+    # BSL: equal highs + structural highs نزدیک
+    bsl_levels = list(eq.get("eq_highs") or [])
+    bsl_levels.append(range_high)
+    # SSL
+    ssl_levels = list(eq.get("eq_lows") or [])
+    ssl_levels.append(range_low)
+
+    # Previous Day High/Low از روزانه
+    if df_1d is not None and len(df_1d) >= 3:
+        # کندل بسته‌شده قبلی
+        d = closed_klines(df_1d) if len(df_1d) >= 3 else df_1d
+        if d is not None and len(d) >= 2:
+            out["pdh"] = float(d["high"].iloc[-1])
+            out["pdl"] = float(d["low"].iloc[-1])
+            bsl_levels.append(out["pdh"])
+            ssl_levels.append(out["pdl"])
+        if len(d) >= 6:
+            week = d.tail(5)
+            out["pwh"] = float(week["high"].max())
+            out["pwl"] = float(week["low"].min())
+            bsl_levels.append(out["pwh"])
+            ssl_levels.append(out["pwl"])
+
+    def uniq_sorted(vals):
+        vals = sorted(set([round(float(v), 6) for v in vals if v is not None]))
+        return vals
+
+    out["bsl"] = [v for v in uniq_sorted(bsl_levels) if v >= price * 0.995][-4:]
+    out["ssl"] = [v for v in uniq_sorted(ssl_levels) if v <= price * 1.005][:4]
+
+    # نزدیک‌ترین BSL بالای قیمت و SSL زیر قیمت
+    above = [v for v in uniq_sorted(bsl_levels) if v > price]
+    below = [v for v in uniq_sorted(ssl_levels) if v < price]
+    out["nearest_bsl"] = min(above) if above else range_high
+    out["nearest_ssl"] = max(below) if below else range_low
+
+    # فاصله نسبی
+    dist_bsl = (out["nearest_bsl"] - price) / price * 100 if out["nearest_bsl"] else None
+    dist_ssl = (price - out["nearest_ssl"]) / price * 100 if out["nearest_ssl"] else None
+
+    notes = []
+    if dist_bsl is not None:
+        notes.append(f"نزدیک‌ترین BSL: {pfmt(out['nearest_bsl'])} ({dist_bsl:+.2f}%)")
+    if dist_ssl is not None:
+        notes.append(f"نزدیک‌ترین SSL: {pfmt(out['nearest_ssl'])} ({dist_ssl:+.2f}%)")
+    notes.append("BSL=نقدینگی بالای سقف | SSL=نقدینگی زیر کف")
+    notes.append("تارگت اول اغلب Internal؛ تارگت نهایی External مخالف")
+    out["note"] = " | ".join(notes[:3])
+    out["ok"] = True
+
+    # اگر قیمت خیلی نزدیک BSL باشد و شادو زده → احتمال جاروب BSL
+    atr = float(calc_atr(df_4h).iloc[-1] or 0)
+    last_high = float(df_4h["high"].iloc[-1])
+    last_low = float(df_4h["low"].iloc[-1])
+    if atr > 0 and out["nearest_bsl"] and last_high >= out["nearest_bsl"] - atr * 0.1:
+        out["bias_hint"] = "near_bsl_sweep"
+    elif atr > 0 and out["nearest_ssl"] and last_low <= out["nearest_ssl"] + atr * 0.1:
+        out["bias_hint"] = "near_ssl_sweep"
+    return out
+
 def detect_stop_hunt(df, lookback=24):
     """
     مدل Stop Hunt:
@@ -1251,7 +1334,7 @@ def detect_corrective_wave(df, lookback=50):
         })
     return out
 
-def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_levels=None, corrective=None):
+def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_levels=None, corrective=None, liquidity=None):
     lines = ["📐 <b>سطوح پیش‌رو (۴H بسته‌شده)</b>"]
     last = df.iloc[-1]
     for name, key in [("SMA20", "sma20"), ("SMA50", "sma50"), ("SMA200", "sma200"),
@@ -1288,6 +1371,26 @@ def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_
             lines.append("• Equal Highs: " + " | ".join(f"<code>{pfmt(v)}</code>" for v in eq_levels["eq_highs"][:3]))
         if eq_levels.get("eq_lows"):
             lines.append("• Equal Lows: " + " | ".join(f"<code>{pfmt(v)}</code>" for v in eq_levels["eq_lows"][:3]))
+    # BSL / SSL + External
+    if liquidity and liquidity.get("ok"):
+        lines.append("\n💧 <b>نقدینگی (BSL / SSL)</b>")
+        if liquidity.get("nearest_bsl") is not None:
+            lines.append(f"• نزدیک‌ترین <b>BSL</b> (بالای سقف): <code>{pfmt(liquidity['nearest_bsl'])}</code>")
+        if liquidity.get("nearest_ssl") is not None:
+            lines.append(f"• نزدیک‌ترین <b>SSL</b> (زیر کف): <code>{pfmt(liquidity['nearest_ssl'])}</code>")
+        if liquidity.get("pdh") is not None:
+            lines.append(f"• PDH: <code>{pfmt(liquidity['pdh'])}</code> | PDL: <code>{pfmt(liquidity.get('pdl'))}</code>")
+        if liquidity.get("pwh") is not None:
+            lines.append(f"• PWH: <code>{pfmt(liquidity['pwh'])}</code> | PWL: <code>{pfmt(liquidity.get('pwl'))}</code>")
+        if liquidity.get("external_high") is not None:
+            lines.append(
+                f"• External Range: <code>{pfmt(liquidity['external_low'])}</code> – <code>{pfmt(liquidity['external_high'])}</code>"
+            )
+        if liquidity.get("bias_hint") == "near_bsl_sweep":
+            lines.append("• ⚠️ قیمت نزدیک جاروب BSL است")
+        elif liquidity.get("bias_hint") == "near_ssl_sweep":
+            lines.append("• ⚠️ قیمت نزدیک جاروب SSL است")
+        lines.append("• تارگت اول: Internal (FVG/OB) | نهایی: External مخالف")
     # هارمونیک
     if harmonic and harmonic.get("ok"):
         lines.append(f"\n🦋 <b>هارمونیک</b>: {esc(harmonic.get('pattern'))}")
@@ -2451,11 +2554,13 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         is_alt = symbol not in ("BTCUSDT", "BTCUSD", "BTC")
         btc_bias = get_btc_structure_bias() if is_alt else None
 
-        # Stop Hunt + Equal levels + هارمونیک + موج اصلاحی
+        # Stop Hunt + Equal levels + هارمونیک + موج اصلاحی + BSL/SSL
         stop_hunt = detect_stop_hunt(df_4h, lookback=28)
         eq_levels = detect_equal_levels(df_4h, lookback=40, tol_pct=0.12)
         harmonic = detect_harmonic_confluence(df_4h, lookback=60)
         corrective = detect_corrective_wave(df_4h, lookback=50)
+        df_1d_liq = fetch_klines(symbol, "1d", 30)
+        liquidity = detect_liquidity_map(df_4h, df_1d=df_1d_liq, lookback=40)
 
         rets = np.diff(np.log(df_4h["close"].values[-80:]))
         mu, sigma = float(np.mean(rets)), float(np.std(rets))
@@ -2468,6 +2573,18 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             macd_hist, geo, regime_info, tf_align, btc_bias, is_alt, session,
             stop_hunt=stop_hunt, harmonic=harmonic, corrective=corrective,
         )
+        # نقدینگی: نزدیک BSL در بایاس نزولی / نزدیک SSL در بایاس صعودی
+        if liquidity and liquidity.get("ok"):
+            if higher == "نزولی" and liquidity.get("bias_hint") == "near_bsl_sweep":
+                score = min(100, score + 4)
+                reasons.append("نزدیک جاروب BSL (هم‌راستا با نزولی)")
+            elif higher == "صعودی" and liquidity.get("bias_hint") == "near_ssl_sweep":
+                score = min(100, score + 4)
+                reasons.append("نزدیک جاروب SSL (هم‌راستا با صعودی)")
+            elif liquidity.get("nearest_bsl"):
+                reasons.append(f"BSL پیش‌رو: {pfmt(liquidity['nearest_bsl'])}")
+            if liquidity.get("nearest_ssl"):
+                reasons.append(f"SSL پیش‌رو: {pfmt(liquidity['nearest_ssl'])}")
 
         onchain = None
         if symbol in ("BTCUSDT", "BTCUSD", "BTC"):
@@ -2671,7 +2788,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             + format_levels_block(
                 signal_price, df_4h, fibs, geo,
                 stop_hunt=stop_hunt, harmonic=harmonic, eq_levels=eq_levels,
-                corrective=corrective,
+                corrective=corrective, liquidity=liquidity,
             )
         )
         if is_strong and pb_zone:
