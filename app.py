@@ -1870,22 +1870,192 @@ def analyze_nds_multi(symbol, current_price=None):
     return results
 
 def detect_order_blocks(df, lookback=40):
+    """
+    Order Block با قدرت:
+    +++ قوی (ایمپالس بزرگ + مومنتوم قوی)
+    ++ نرمال
+    + ضعیف (کندل کوچک / بدون مومنتوم — ترجیحاً اجتناب)
+    """
     if df is None or len(df) < lookback + 5:
         return []
-    sub = df.tail(lookback).copy()
+    sub = df.tail(lookback).copy().reset_index(drop=True)
     atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return []
     blocks = []
-    for i in range(2, len(sub) - 2):
-        body = abs(sub["close"].iloc[i] - sub["open"].iloc[i])
-        rng = sub["high"].iloc[i] - sub["low"].iloc[i]
-        if rng <= 0 or atr <= 0 or body <= atr * 0.8 or body / rng <= 0.55:
+    for i in range(2, len(sub) - 3):
+        o = float(sub["open"].iloc[i])
+        h = float(sub["high"].iloc[i])
+        l = float(sub["low"].iloc[i])
+        c = float(sub["close"].iloc[i])
+        body = abs(c - o)
+        rng = h - l
+        if rng <= 0 or body < atr * 0.45:
             continue
-        direction = "bullish" if sub["close"].iloc[i] > sub["open"].iloc[i] else "bearish"
-        if direction == "bullish" and sub["low"].iloc[i + 1: i + 3].min() >= sub["low"].iloc[i] * 0.998:
-            blocks.append({"type": "bullish_ob", "low": float(sub["low"].iloc[i]), "high": float(sub["high"].iloc[i])})
-        if direction == "bearish" and sub["high"].iloc[i + 1: i + 3].max() <= sub["high"].iloc[i] * 1.002:
-            blocks.append({"type": "bearish_ob", "low": float(sub["low"].iloc[i]), "high": float(sub["high"].iloc[i])})
-    return blocks[-3:]
+        body_ratio = body / rng
+        # قدرت ایمپالس کندل‌های بعدی (۲–۴ کندل بعد)
+        future_move = 0.0
+        if c > o:
+            future_move = float(sub["high"].iloc[i + 1: i + 4].max()) - c
+        else:
+            future_move = c - float(sub["low"].iloc[i + 1: i + 4].min())
+        impulse_atr = future_move / atr
+        # امتیاز قدرت
+        if body >= atr * 1.35 and body_ratio >= 0.65 and impulse_atr >= 1.2:
+            strength, stars = "strong", "+++"
+        elif body >= atr * 0.85 and body_ratio >= 0.55 and impulse_atr >= 0.6:
+            strength, stars = "normal", "++"
+        else:
+            strength, stars = "weak", "+"
+        if c > o and float(sub["low"].iloc[i + 1: i + 3].min()) >= l * 0.998:
+            # Demand / Bullish OB — پایه قبل از حرکت صعودی
+            blocks.append({
+                "type": "bullish_ob",
+                "low": l, "high": max(o, c),
+                "strength": strength, "stars": stars,
+                "note": f"Demand OB {stars}",
+            })
+        if c < o and float(sub["high"].iloc[i + 1: i + 3].max()) <= h * 1.002:
+            blocks.append({
+                "type": "bearish_ob",
+                "low": min(o, c), "high": h,
+                "strength": strength, "stars": stars,
+                "note": f"Supply OB {stars}",
+            })
+    # قوی‌ها را اول نگه دار
+    blocks.sort(key=lambda b: {"strong": 0, "normal": 1, "weak": 2}.get(b.get("strength"), 3))
+    return blocks[:4]
+
+
+def detect_retest_patterns(df, lookback=50):
+    """
+    الگوهای شکست+ریتست (مثلث، وج، پرچم) — تشخیص تقریبی هندسی.
+    خروجی: نوع، جهت، entry/sl/tp پیشنهادی در صورت تأیید ریتست.
+    """
+    out = {"ok": False, "pattern": None, "direction": None, "note": None,
+           "entry": None, "sl": None, "tp": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    highs = sub["high"].values
+    lows = sub["low"].values
+    closes = sub["close"].values
+    n = len(sub)
+    price = float(closes[-1])
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+
+    # سوئینگ‌های ساده
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.45)
+    if len(nodes) < 4:
+        return out
+    pts = nodes[-6:]
+    # کانال/پرچم: دو سقف نزولی و دو کف صعودی یا برعکس
+    hi_pts = [p for p in pts if p["type"] == "high"]
+    lo_pts = [p for p in pts if p["type"] == "low"]
+
+    # Bullish Flag تقریبی: بعد از صعود، کانال نزولی کوتاه سپس شکست بالا
+    span = float(max(highs) - min(lows))
+    if span <= 0:
+        return out
+    last_third = sub.tail(max(8, n // 3))
+    first_third = sub.head(max(8, n // 3))
+    up_impulse = float(first_third["close"].iloc[-1] - first_third["close"].iloc[0])
+    down_impulse = float(first_third["close"].iloc[0] - first_third["close"].iloc[-1])
+
+    # Falling wedge / bullish: کف‌ها بالاتر، سقف‌ها پایین‌تر، فشردگی
+    if len(lo_pts) >= 2 and len(hi_pts) >= 2:
+        lo_slope = lo_pts[-1]["price"] - lo_pts[0]["price"]
+        hi_slope = hi_pts[-1]["price"] - hi_pts[0]["price"]
+        # Falling wedge (صعودی)
+        if lo_slope > 0 and hi_slope < 0 and abs(hi_slope) > atr * 0.2:
+            ceil = hi_pts[-1]["price"]
+            floor = lo_pts[-1]["price"]
+            height = abs(hi_pts[0]["price"] - lo_pts[0]["price"])
+            if price > ceil:
+                out.update({
+                    "ok": True, "pattern": "falling_wedge", "direction": "bullish",
+                    "entry": price, "sl": floor - atr * 0.3,
+                    "tp": price + max(height, atr * 1.5),
+                    "note": "Falling Wedge — شکست بالا؛ SL زیر ریتست کف",
+                })
+                return out
+        # Rising wedge (نزولی)
+        if lo_slope < 0 and hi_slope > 0 and abs(lo_slope) > atr * 0.2:
+            ceil = hi_pts[-1]["price"]
+            floor = lo_pts[-1]["price"]
+            height = abs(hi_pts[0]["price"] - lo_pts[0]["price"])
+            if price < floor:
+                out.update({
+                    "ok": True, "pattern": "rising_wedge", "direction": "bearish",
+                    "entry": price, "sl": ceil + atr * 0.3,
+                    "tp": price - max(height, atr * 1.5),
+                    "note": "Rising Wedge — شکست پایین؛ SL بالای ریتست",
+                })
+                return out
+
+    # Bullish flag: ایمپالس صعودی + کانال اصلاحی سپس شکست
+    if up_impulse > atr * 1.5:
+        flag_high = float(last_third["high"].max())
+        flag_low = float(last_third["low"].min())
+        if price > flag_high and (flag_high - flag_low) < up_impulse * 0.7:
+            out.update({
+                "ok": True, "pattern": "bullish_flag", "direction": "bullish",
+                "entry": price, "sl": flag_low - atr * 0.25,
+                "tp": price + up_impulse,
+                "note": "Bullish Flag — TP≈طول میله پرچم؛ SL زیر ریتست",
+            })
+            return out
+    if down_impulse > atr * 1.5:
+        flag_high = float(last_third["high"].max())
+        flag_low = float(last_third["low"].min())
+        if price < flag_low and (flag_high - flag_low) < down_impulse * 0.7:
+            out.update({
+                "ok": True, "pattern": "bearish_flag", "direction": "bearish",
+                "entry": price, "sl": flag_high + atr * 0.25,
+                "tp": price - down_impulse,
+                "note": "Bearish Flag — TP≈طول میله؛ SL بالای ریتست",
+            })
+            return out
+    return out
+
+
+def detect_wolfe_hint(df, lookback=40):
+    """
+    اشاره ساده Wolfe Wave: ۵ نقطه سوئینگ با خط ۱-۳-۵ و هدف از ۲-۴.
+    فقط هم‌راستایی؛ شمارش کامل ذهنی است.
+    """
+    out = {"ok": False, "direction": None, "note": None, "target": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.5)
+    if len(nodes) < 5:
+        return out
+    pts = nodes[-5:]
+    types = [p["type"] for p in pts]
+    prices = [p["price"] for p in pts]
+    # الگوی صعودی تقریبی: L H L H L  یا شروع با high برای نزولی
+    if types == ["low", "high", "low", "high", "low"]:
+        # موج ۵ کف؛ هدف از امتداد ۱-۴
+        p1, p2, p3, p4, p5 = prices
+        # هدف تقریبی: خط ۲-۴ امتداد
+        target = p4 + (p4 - p2)
+        if p5 < p3 and p3 < p1:
+            out.update({
+                "ok": True, "direction": "bullish", "target": target,
+                "note": f"Wolfe صعودی محتمل | هدف≈{pfmt(target)}",
+            })
+    elif types == ["high", "low", "high", "low", "high"]:
+        p1, p2, p3, p4, p5 = prices
+        target = p4 - (p2 - p4)
+        if p5 > p3 and p3 > p1:
+            out.update({
+                "ok": True, "direction": "bearish", "target": target,
+                "note": f"Wolfe نزولی محتمل | هدف≈{pfmt(target)}",
+            })
+    return out
 
 def calculate_signal_score(
     nds_results, rsi, funding, volume_ratio, higher_bias,
@@ -1907,15 +2077,18 @@ def calculate_signal_score(
         score -= 6
         risks.append(geo.get("reason") or "NDS ناکافی")
     if tf_align:
-        reasons.append(f"TF ↑{tf_align['bull']} ↓{tf_align['bear']} بالاتر:{tf_align['higher_bias']}")
+        reasons.append(
+            f"TF ↑{tf_align.get('bull', 0)} ↓{tf_align.get('bear', 0)} "
+            f"بالاتر:{tf_align.get('higher_bias', '—')}"
+        )
         if higher_bias == "صعودی":
-            if tf_align["align_long_ok"]:
+            if tf_align.get("align_long_ok"):
                 score += 12
             else:
                 score -= 10
                 risks.append("هم‌راستایی LONG ناکافی")
         elif higher_bias == "نزولی":
-            if tf_align["align_short_ok"]:
+            if tf_align.get("align_short_ok"):
                 score += 12
             else:
                 score -= 10
@@ -2001,7 +2174,7 @@ def calculate_signal_score(
         else:
             score -= 2
             risks.append("MACD خلاف")
-    reasons.append("مبنای سیگنال: کندل ۴H بسته")
+    reasons.append("مبنای سیگنال: کندل بسته‌شده (نه باز)")
     return max(0, min(100, round(score, 1))), unique_lines(reasons), unique_lines(risks), higher_bias
 
 def calculate_dollar_sl_tp(
@@ -2804,6 +2977,9 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         wick_rej = detect_wick_rejection(df_4h, lookback=12)
         demand_zones = detect_demand_supply_zones(df_4h, lookback=40)
         wyckoff = detect_wyckoff_phase(df_4h, lookback=50)
+        retest_pat = detect_retest_patterns(df_4h, lookback=50)
+        wolfe = detect_wolfe_hint(df_4h, lookback=40)
+        obs = detect_order_blocks(df_4h)
 
         rets = np.diff(np.log(df_4h["close"].values[-80:]))
         mu, sigma = float(np.mean(rets)), float(np.std(rets))
@@ -2865,6 +3041,37 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 reasons.append(wyckoff.get("note"))
             else:
                 reasons.append(wyckoff.get("note") or ph)
+        # Retest patterns (پرچم/وج/مثلث)
+        if retest_pat and retest_pat.get("ok"):
+            if retest_pat.get("direction") == "bullish" and higher == "صعودی":
+                score = min(100, score + 5)
+                reasons.append(retest_pat.get("note"))
+            elif retest_pat.get("direction") == "bearish" and higher == "نزولی":
+                score = min(100, score + 5)
+                reasons.append(retest_pat.get("note"))
+            else:
+                reasons.append(retest_pat.get("note") or retest_pat.get("pattern"))
+        # Wolfe hint
+        if wolfe and wolfe.get("ok"):
+            if wolfe.get("direction") == "bullish" and higher == "صعودی":
+                score = min(100, score + 3)
+                reasons.append(wolfe.get("note"))
+            elif wolfe.get("direction") == "bearish" and higher == "نزولی":
+                score = min(100, score + 3)
+                reasons.append(wolfe.get("note"))
+            else:
+                reasons.append(wolfe.get("note") or "Wolfe")
+        # Order Block قدرت
+        for o in obs:
+            if o.get("strength") == "strong":
+                if o.get("type") == "bullish_ob" and higher == "صعودی":
+                    score = min(100, score + 3)
+                    reasons.append(o.get("note") or "Demand OB +++")
+                elif o.get("type") == "bearish_ob" and higher == "نزولی":
+                    score = min(100, score + 3)
+                    reasons.append(o.get("note") or "Supply OB +++")
+            elif o.get("strength") == "weak":
+                risks.append(f"OB ضعیف {o.get('stars', '+')} — ترجیح اجتناب")
 
         onchain = None
         if symbol in ("BTCUSDT", "BTCUSD", "BTC"):
@@ -2991,7 +3198,6 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         reward_usd = abs(tp - entry) / entry * margin * lev if entry and tp else 0
         rr = reward_usd / risk_usd if risk_usd > 0 else 0
         fibs = calc_fib(df_4h)
-        obs = detect_order_blocks(df_4h)
 
         pb_zone = None
         if is_strong and direction:
@@ -3102,8 +3308,14 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         if onchain and onchain.get("ok"):
             detail2 += "\n\n" + format_onchain_html(onchain)
         if obs:
-            detail2 += "\n\n<b>OB</b>\n" + "\n".join(
-                [f"• {'↑' if o['type']=='bullish_ob' else '↓'} <code>{pfmt(o['low'])}</code>–<code>{pfmt(o['high'])}</code>" for o in obs]
+            detail2 += "\n\n<b>Order Block (قدرت)</b>\n" + "\n".join(
+                [
+                    f"• {'↑Demand' if o['type']=='bullish_ob' else '↓Supply'} "
+                    f"{esc(o.get('stars', '+'))} "
+                    f"<code>{pfmt(o['low'])}</code>–<code>{pfmt(o['high'])}</code>"
+                    + (f" | ضعیف—اجتناب" if o.get("strength") == "weak" else "")
+                    for o in obs
+                ]
             )
         await update.message.reply_text(detail2, parse_mode="HTML")
 
@@ -3359,6 +3571,8 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         wick_rej = detect_wick_rejection(df, lookback=10)
         demand_zones = detect_demand_supply_zones(df, lookback=36)
         wyckoff = detect_wyckoff_phase(df, lookback=40)
+        retest_pat = detect_retest_patterns(df, lookback=45)
+        wolfe = detect_wolfe_hint(df, lookback=36)
         fibs = calc_fib(df)
         obs = detect_order_blocks(df)
 
@@ -3366,11 +3580,18 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         multi_nds = {tf: geo}
         for k, v in htf_biases.items():
             multi_nds[k] = {"bias": v}
-        tf_align = {"bull": sum(1 for b in htf_biases.values() if b == "صعودی"),
-                    "bear": sum(1 for b in htf_biases.values() if b == "نزولی"),
-                    "higher_bias": primary_bias}
+        bull_n = sum(1 for b in htf_biases.values() if b == "صعودی")
+        bear_n = sum(1 for b in htf_biases.values() if b == "نزولی")
+        tf_align = {
+            "bull": bull_n,
+            "bear": bear_n,
+            "higher_bias": primary_bias,
+            # برای اسکالپ: هم‌راستایی با primary HTF کافی است
+            "align_long_ok": primary_bias == "صعودی" and geo.get("bias") == "صعودی",
+            "align_short_ok": primary_bias == "نزولی" and geo.get("bias") == "نزولی",
+        }
         score, reasons, risks, higher = calculate_signal_score(
-            multi_nds, rsi, funding, vol_ratio, geo.get("bias"),
+            multi_nds, rsi, funding, vol_ratio, primary_bias or geo.get("bias"),
             macd_hist, geo, regime_info, tf_align, None, symbol not in ("BTCUSDT", "BTC"), session,
             stop_hunt=stop_hunt, harmonic=harmonic, corrective=corrective,
         )
@@ -3382,6 +3603,36 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         if not htf_aligned:
             risks.append(f"عدم هم‌راستایی با {htf_cfg['label']}: LTF={geo.get('bias')} | HTF={primary_bias}")
             score = min(score, SCALP_MIN_SCORE - 1)
+
+        # الگوهای شکست/ریتست + Wolfe + OB قوی
+        if retest_pat and retest_pat.get("ok"):
+            if retest_pat.get("direction") == "bullish" and primary_bias == "صعودی":
+                score = min(100, score + 5)
+                reasons.append(retest_pat.get("note"))
+            elif retest_pat.get("direction") == "bearish" and primary_bias == "نزولی":
+                score = min(100, score + 5)
+                reasons.append(retest_pat.get("note"))
+            else:
+                reasons.append(retest_pat.get("note") or str(retest_pat.get("pattern")))
+        if wolfe and wolfe.get("ok"):
+            if wolfe.get("direction") == "bullish" and primary_bias == "صعودی":
+                score = min(100, score + 3)
+                reasons.append(wolfe.get("note"))
+            elif wolfe.get("direction") == "bearish" and primary_bias == "نزولی":
+                score = min(100, score + 3)
+                reasons.append(wolfe.get("note"))
+            else:
+                reasons.append(wolfe.get("note") or "Wolfe")
+        for o in obs:
+            if o.get("strength") == "strong":
+                if o.get("type") == "bullish_ob" and primary_bias == "صعودی":
+                    score = min(100, score + 3)
+                    reasons.append(o.get("note") or "Demand OB +++")
+                elif o.get("type") == "bearish_ob" and primary_bias == "نزولی":
+                    score = min(100, score + 3)
+                    reasons.append(o.get("note") or "Supply OB +++")
+            elif o.get("strength") == "weak":
+                risks.append(f"OB ضعیف {o.get('stars', '+')} — ترجیح اجتناب")
 
         # سشن ضعیف → آستانه بالاتر
         min_score_now = SCALP_MIN_SCORE
@@ -3425,13 +3676,23 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
                     hunt_ext = stop_hunt.get("extreme")
                 elif direction == "SHORT" and stop_hunt.get("type") == "bearish_sweep":
                     hunt_ext = stop_hunt.get("extreme")
-            # تارگت مستطیل اگر هم‌راستا
+            # تارگت مستطیل / ریتست / Wolfe اگر هم‌راستا
             tp_hint = geo.get("tp_hint")
             if rectangle and rectangle.get("ok") and rectangle.get("target"):
                 if direction == "LONG" and rectangle.get("direction") == "bullish":
                     tp_hint = rectangle["target"]
                 elif direction == "SHORT" and rectangle.get("direction") == "bearish":
                     tp_hint = rectangle["target"]
+            if retest_pat and retest_pat.get("ok") and retest_pat.get("tp"):
+                if direction == "LONG" and retest_pat.get("direction") == "bullish":
+                    tp_hint = retest_pat["tp"]
+                elif direction == "SHORT" and retest_pat.get("direction") == "bearish":
+                    tp_hint = retest_pat["tp"]
+            if wolfe and wolfe.get("ok") and wolfe.get("target"):
+                if direction == "LONG" and wolfe.get("direction") == "bullish":
+                    tp_hint = wolfe["target"]
+                elif direction == "SHORT" and wolfe.get("direction") == "bearish":
+                    tp_hint = wolfe["target"]
             sl, tp = calculate_dollar_sl_tp(
                 entry, direction, atr, margin, lev, RISK_PER_TRADE,
                 structure_low=geo.get("last_low"), structure_high=geo.get("last_high"),
@@ -3516,6 +3777,20 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         if funding is not None:
             detail2 += f"• فاندینگ <code>{funding:.4f}%</code>\n"
         detail2 += f"📡 {format_price_sources(multi)}"
+        if obs:
+            detail2 += "\n\n<b>Order Block (قدرت)</b>\n" + "\n".join(
+                [
+                    f"• {'↑Demand' if o['type']=='bullish_ob' else '↓Supply'} "
+                    f"{esc(o.get('stars', '+'))} "
+                    f"<code>{pfmt(o['low'])}</code>–<code>{pfmt(o['high'])}</code>"
+                    + (" | ضعیف—اجتناب" if o.get("strength") == "weak" else "")
+                    for o in obs
+                ]
+            )
+        if retest_pat and retest_pat.get("ok"):
+            detail2 += f"\n\n📐 <b>الگوی ریتست</b>: {esc(retest_pat.get('note'))}"
+        if wolfe and wolfe.get("ok"):
+            detail2 += f"\n🌊 <b>Wolfe</b>: {esc(wolfe.get('note'))}"
         await msg.reply_text(detail2, parse_mode="HTML")
 
         mc_label = {"5m": "~30–60د", "15m": "~1–2س", "30m": "~2–3س"}.get(tf, tf)
@@ -3570,7 +3845,11 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         except Exception:
             pass
     except Exception as e:
-        await status.edit_text(f"❌ اسکالپ: {esc(str(e)[:140])}")
+        err = str(e)
+        # پیام تمیز برای کاربر
+        if "align_short_ok" in err or "align_long_ok" in err:
+            err = "خطای هم‌راستایی تایم‌فریم — نسخه جدید را دیپلوی کنید"
+        await status.edit_text(f"❌ اسکالپ: {esc(err[:120])}")
 
 def main():
     if not BOT_TOKEN:
