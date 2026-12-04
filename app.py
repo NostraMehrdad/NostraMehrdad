@@ -2057,6 +2057,205 @@ def detect_wolfe_hint(df, lookback=40):
             })
     return out
 
+
+def detect_hidden_divergence(df, lookback=40):
+    """
+    واگرایی مخفی (Hidden Divergence) = ادامه روند:
+    - Bullish Hidden: قیمت HL، RSI = LL  → ادامه صعود
+    - Bearish Hidden: قیمت LH، RSI = HH  → ادامه نزول
+    واگرایی معمولی (regular) فقط به‌عنوان هشدار برگشت ذکر می‌شود.
+    """
+    out = {
+        "ok": False, "type": None, "direction": None,
+        "note": None, "regular": None,
+    }
+    if df is None or len(df) < lookback or "rsi" not in df.columns:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.45)
+    if len(nodes) < 4:
+        return out
+    # دو کف / دو سقف آخر قیمت
+    lows = [n for n in nodes if n["type"] == "low"]
+    highs = [n for n in nodes if n["type"] == "high"]
+    rsi_vals = sub["rsi"].values
+
+    def rsi_at(idx):
+        i = int(max(0, min(len(rsi_vals) - 1, idx)))
+        v = rsi_vals[i]
+        return float(v) if v == v else None
+
+    # Hidden Bullish: قیمت Higher Low، RSI Lower Low
+    if len(lows) >= 2:
+        l1, l2 = lows[-2], lows[-1]
+        r1, r2 = rsi_at(l1["index"]), rsi_at(l2["index"])
+        if r1 is not None and r2 is not None:
+            if l2["price"] > l1["price"] and r2 < r1:
+                out.update({
+                    "ok": True, "type": "hidden_bullish", "direction": "bullish",
+                    "note": f"واگرایی مخفی صعودی (قیمت HL / RSI LL) → ادامه روند صعودی",
+                })
+                return out
+            # Regular bearish warning: price LL, RSI HL
+            if l2["price"] < l1["price"] and r2 > r1:
+                out["regular"] = "واگرایی معمولی نزولی محتمل (هشدار برگشت)"
+
+    # Hidden Bearish: قیمت Lower High، RSI Higher High
+    if len(highs) >= 2:
+        h1, h2 = highs[-2], highs[-1]
+        r1, r2 = rsi_at(h1["index"]), rsi_at(h2["index"])
+        if r1 is not None and r2 is not None:
+            if h2["price"] < h1["price"] and r2 > r1:
+                out.update({
+                    "ok": True, "type": "hidden_bearish", "direction": "bearish",
+                    "note": f"واگرایی مخفی نزولی (قیمت LH / RSI HH) → ادامه روند نزولی",
+                })
+                return out
+            if h2["price"] > h1["price"] and r2 < r1:
+                out["regular"] = "واگرایی معمولی صعودی محتمل (هشدار برگشت)"
+    if out.get("regular") and not out["ok"]:
+        out["note"] = out["regular"]
+    return out
+
+
+def detect_bos_choch(df, lookback=40):
+    """
+    BOS (Break of Structure) و CHoCH (Change of Character) ساده.
+    BOS = ادامه شکست ساختار هم‌جهت | CHoCH = شکست خلاف روند قبلی.
+    """
+    out = {
+        "ok": False, "event": None, "direction": None,
+        "level": None, "note": None,
+    }
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.5)
+    if len(nodes) < 4:
+        return out
+    price = float(sub["close"].iloc[-1])
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    # روند اخیر از سوئینگ‌ها
+    highs = [n for n in nodes if n["type"] == "high"]
+    lows = [n for n in nodes if n["type"] == "low"]
+    if len(highs) < 2 or len(lows) < 2:
+        return out
+    last_h, prev_h = highs[-1], highs[-2]
+    last_l, prev_l = lows[-1], lows[-2]
+    # ساختار صعودی: HH + HL
+    bull_struct = last_h["price"] > prev_h["price"] and last_l["price"] > prev_l["price"]
+    bear_struct = last_h["price"] < prev_h["price"] and last_l["price"] < prev_l["price"]
+
+    # BOS صعودی: شکست سقف آخر
+    if price > last_h["price"] + atr * 0.05:
+        if bull_struct or last_l["price"] > prev_l["price"]:
+            out.update({
+                "ok": True, "event": "BOS", "direction": "bullish",
+                "level": last_h["price"],
+                "note": f"BOS صعودی بالای {pfmt(last_h['price'])} — ادامه ساختار",
+            })
+        else:
+            out.update({
+                "ok": True, "event": "CHoCH", "direction": "bullish",
+                "level": last_h["price"],
+                "note": f"CHoCH صعودی (تغییر کاراکتر) بالای {pfmt(last_h['price'])}",
+            })
+        return out
+    # BOS نزولی: شکست کف آخر
+    if price < last_l["price"] - atr * 0.05:
+        if bear_struct or last_h["price"] < prev_h["price"]:
+            out.update({
+                "ok": True, "event": "BOS", "direction": "bearish",
+                "level": last_l["price"],
+                "note": f"BOS نزولی زیر {pfmt(last_l['price'])} — ادامه ساختار",
+            })
+        else:
+            out.update({
+                "ok": True, "event": "CHoCH", "direction": "bearish",
+                "level": last_l["price"],
+                "note": f"CHoCH نزولی (تغییر کاراکتر) زیر {pfmt(last_l['price'])}",
+            })
+        return out
+    # ساختار بدون شکست تازه
+    if bull_struct:
+        out.update({
+            "ok": True, "event": "structure", "direction": "bullish",
+            "level": last_l["price"],
+            "note": f"ساختار HH+HL فعال | حمایت {pfmt(last_l['price'])}",
+        })
+    elif bear_struct:
+        out.update({
+            "ok": True, "event": "structure", "direction": "bearish",
+            "level": last_h["price"],
+            "note": f"ساختار LH+LL فعال | مقاومت {pfmt(last_h['price'])}",
+        })
+    return out
+
+
+def detect_pa_trigger(df, lookback=8):
+    """
+    تریگر پرایس‌اکشن ساده روی کندل‌های اخیر:
+    Pin Bar / Engulfing / Marubozu — برای تأیید ورود (نه سیگنال تنها).
+    """
+    out = {"ok": False, "pattern": None, "direction": None, "note": None}
+    if df is None or len(df) < lookback + 2:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    i = len(sub) - 1
+    o, h, l, c = [float(sub[x].iloc[i]) for x in ("open", "high", "low", "close")]
+    body = abs(c - o)
+    rng = h - l
+    if rng <= 0:
+        return out
+    upper = h - max(o, c)
+    lower = min(o, c) - l
+    # Pin bar صعودی
+    if lower >= body * 2 and lower >= atr * 0.4 and upper <= body * 0.6 and c >= o:
+        out.update({
+            "ok": True, "pattern": "pin_bar", "direction": "bullish",
+            "note": "Pin Bar صعودی (شادو پایین بلند)",
+        })
+        return out
+    # Pin bar نزولی
+    if upper >= body * 2 and upper >= atr * 0.4 and lower <= body * 0.6 and c <= o:
+        out.update({
+            "ok": True, "pattern": "pin_bar", "direction": "bearish",
+            "note": "Pin Bar نزولی (شادو بالا بلند)",
+        })
+        return out
+    # Engulfing
+    if i >= 1:
+        o1, c1 = float(sub["open"].iloc[i - 1]), float(sub["close"].iloc[i - 1])
+        if c > o and c1 < o1 and c >= o1 and o <= c1 and body >= atr * 0.5:
+            out.update({
+                "ok": True, "pattern": "engulfing", "direction": "bullish",
+                "note": "Engulfing صعودی",
+            })
+            return out
+        if c < o and c1 > o1 and c <= o1 and o >= c1 and body >= atr * 0.5:
+            out.update({
+                "ok": True, "pattern": "engulfing", "direction": "bearish",
+                "note": "Engulfing نزولی",
+            })
+            return out
+    # Marubozu
+    if body / rng >= 0.85 and body >= atr * 0.7:
+        if c > o:
+            out.update({
+                "ok": True, "pattern": "marubozu", "direction": "bullish",
+                "note": "Marubozu صعودی (بدنه قوی)",
+            })
+        else:
+            out.update({
+                "ok": True, "pattern": "marubozu", "direction": "bearish",
+                "note": "Marubozu نزولی (بدنه قوی)",
+            })
+    return out
+
+
 def calculate_signal_score(
     nds_results, rsi, funding, volume_ratio, higher_bias,
     macd_hist=None, geo=None, regime_info=None, tf_align=None,
@@ -2980,6 +3179,9 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         retest_pat = detect_retest_patterns(df_4h, lookback=50)
         wolfe = detect_wolfe_hint(df_4h, lookback=40)
         obs = detect_order_blocks(df_4h)
+        hidden_div = detect_hidden_divergence(df_4h, lookback=40)
+        bos_choch = detect_bos_choch(df_4h, lookback=40)
+        pa_trigger = detect_pa_trigger(df_4h, lookback=8)
 
         rets = np.diff(np.log(df_4h["close"].values[-80:]))
         mu, sigma = float(np.mean(rets)), float(np.std(rets))
@@ -3072,6 +3274,39 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                     reasons.append(o.get("note") or "Supply OB +++")
             elif o.get("strength") == "weak":
                 risks.append(f"OB ضعیف {o.get('stars', '+')} — ترجیح اجتناب")
+        # واگرایی مخفی (ادامه روند)
+        if hidden_div and hidden_div.get("ok"):
+            if hidden_div.get("direction") == "bullish" and higher == "صعودی":
+                score = min(100, score + 6)
+                reasons.append(hidden_div.get("note"))
+            elif hidden_div.get("direction") == "bearish" and higher == "نزولی":
+                score = min(100, score + 6)
+                reasons.append(hidden_div.get("note"))
+            else:
+                reasons.append(hidden_div.get("note") or "Hidden Div")
+        elif hidden_div and hidden_div.get("regular"):
+            risks.append(hidden_div["regular"])
+        # BOS / CHoCH
+        if bos_choch and bos_choch.get("ok"):
+            ev = bos_choch.get("event")
+            if bos_choch.get("direction") == "bullish" and higher == "صعودی":
+                score = min(100, score + (5 if ev == "BOS" else 4 if ev == "CHoCH" else 2))
+                reasons.append(bos_choch.get("note"))
+            elif bos_choch.get("direction") == "bearish" and higher == "نزولی":
+                score = min(100, score + (5 if ev == "BOS" else 4 if ev == "CHoCH" else 2))
+                reasons.append(bos_choch.get("note"))
+            else:
+                reasons.append(bos_choch.get("note") or ev)
+        # تریگر PA
+        if pa_trigger and pa_trigger.get("ok"):
+            if pa_trigger.get("direction") == "bullish" and higher == "صعودی":
+                score = min(100, score + 3)
+                reasons.append(pa_trigger.get("note"))
+            elif pa_trigger.get("direction") == "bearish" and higher == "نزولی":
+                score = min(100, score + 3)
+                reasons.append(pa_trigger.get("note"))
+            else:
+                reasons.append(pa_trigger.get("note") or pa_trigger.get("pattern"))
 
         onchain = None
         if symbol in ("BTCUSDT", "BTCUSD", "BTC"):
@@ -3317,6 +3552,16 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                     for o in obs
                 ]
             )
+        if hidden_div and (hidden_div.get("ok") or hidden_div.get("note")):
+            detail2 += f"\n\n📉 <b>واگرایی</b>: {esc(hidden_div.get('note'))}"
+        if bos_choch and bos_choch.get("ok"):
+            detail2 += f"\n🏗 <b>BOS/CHoCH</b>: {esc(bos_choch.get('note'))}"
+        if pa_trigger and pa_trigger.get("ok"):
+            detail2 += f"\n🕯 <b>تریگر PA</b>: {esc(pa_trigger.get('note'))}"
+        if retest_pat and retest_pat.get("ok"):
+            detail2 += f"\n📐 <b>ریتست</b>: {esc(retest_pat.get('note'))}"
+        if wolfe and wolfe.get("ok"):
+            detail2 += f"\n🌊 <b>Wolfe</b>: {esc(wolfe.get('note'))}"
         await update.message.reply_text(detail2, parse_mode="HTML")
 
         # مونت‌کارلو در متن پاسخ
@@ -3575,6 +3820,9 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         wolfe = detect_wolfe_hint(df, lookback=36)
         fibs = calc_fib(df)
         obs = detect_order_blocks(df)
+        hidden_div = detect_hidden_divergence(df, lookback=36)
+        bos_choch = detect_bos_choch(df, lookback=36)
+        pa_trigger = detect_pa_trigger(df, lookback=8)
 
         # امتیاز پایه + هم‌راستایی HTF
         multi_nds = {tf: geo}
@@ -3633,6 +3881,36 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
                     reasons.append(o.get("note") or "Supply OB +++")
             elif o.get("strength") == "weak":
                 risks.append(f"OB ضعیف {o.get('stars', '+')} — ترجیح اجتناب")
+        if hidden_div and hidden_div.get("ok"):
+            if hidden_div.get("direction") == "bullish" and primary_bias == "صعودی":
+                score = min(100, score + 6)
+                reasons.append(hidden_div.get("note"))
+            elif hidden_div.get("direction") == "bearish" and primary_bias == "نزولی":
+                score = min(100, score + 6)
+                reasons.append(hidden_div.get("note"))
+            else:
+                reasons.append(hidden_div.get("note") or "Hidden Div")
+        elif hidden_div and hidden_div.get("regular"):
+            risks.append(hidden_div["regular"])
+        if bos_choch and bos_choch.get("ok"):
+            ev = bos_choch.get("event")
+            if bos_choch.get("direction") == "bullish" and primary_bias == "صعودی":
+                score = min(100, score + (5 if ev == "BOS" else 4 if ev == "CHoCH" else 2))
+                reasons.append(bos_choch.get("note"))
+            elif bos_choch.get("direction") == "bearish" and primary_bias == "نزولی":
+                score = min(100, score + (5 if ev == "BOS" else 4 if ev == "CHoCH" else 2))
+                reasons.append(bos_choch.get("note"))
+            else:
+                reasons.append(bos_choch.get("note") or str(ev))
+        if pa_trigger and pa_trigger.get("ok"):
+            if pa_trigger.get("direction") == "bullish" and primary_bias == "صعودی":
+                score = min(100, score + 3)
+                reasons.append(pa_trigger.get("note"))
+            elif pa_trigger.get("direction") == "bearish" and primary_bias == "نزولی":
+                score = min(100, score + 3)
+                reasons.append(pa_trigger.get("note"))
+            else:
+                reasons.append(pa_trigger.get("note") or pa_trigger.get("pattern"))
 
         # سشن ضعیف → آستانه بالاتر
         min_score_now = SCALP_MIN_SCORE
@@ -3791,6 +4069,12 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
             detail2 += f"\n\n📐 <b>الگوی ریتست</b>: {esc(retest_pat.get('note'))}"
         if wolfe and wolfe.get("ok"):
             detail2 += f"\n🌊 <b>Wolfe</b>: {esc(wolfe.get('note'))}"
+        if hidden_div and (hidden_div.get("ok") or hidden_div.get("note")):
+            detail2 += f"\n📉 <b>واگرایی</b>: {esc(hidden_div.get('note'))}"
+        if bos_choch and bos_choch.get("ok"):
+            detail2 += f"\n🏗 <b>BOS/CHoCH</b>: {esc(bos_choch.get('note'))}"
+        if pa_trigger and pa_trigger.get("ok"):
+            detail2 += f"\n🕯 <b>تریگر PA</b>: {esc(pa_trigger.get('note'))}"
         await msg.reply_text(detail2, parse_mode="HTML")
 
         mc_label = {"5m": "~30–60د", "15m": "~1–2س", "30m": "~2–3س"}.get(tf, tf)
