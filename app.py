@@ -52,7 +52,10 @@ SUBSCRIPTION_PRICE = 10
 SUBSCRIPTION_DAYS = 30
 
 # جفت‌های پیش‌فرض
-DEFAULT_SYMBOLS = ["BTCUSDT", "QNTUSDT"]
+DEFAULT_SYMBOLS = ["BTCUSDT", "QNTUSDT", "XRPUSDT", "XLMUSDT", "HBARUSDT"]
+WATCHLIST_MOVE_PCT = 1.8  # درصد حرکت برای نوتیف واچ‌لیست
+NOTIFY_RETRY_FILE = "notify_retry.json"
+MAX_NOTIFY_RETRIES = 5
 
 USERS_FILE = "users.json"
 JOURNAL_FILE = "journal.json"
@@ -71,7 +74,7 @@ DEFAULT_MARGIN = 5.0
 DEFAULT_LEVERAGE = 8
 RISK_PER_TRADE = 0.5
 RATE_LIMIT_SECONDS = 45
-MONITOR_INTERVAL = 75
+MONITOR_INTERVAL = 55  # سریع‌تر برای هشدار وقتی دستگاه/تلگرام بسته است
 DANGER_PERCENT = 0.35
 PULLBACK_ALERT_PCT = 0.012
 MIN_SIGNAL_SCORE = 70
@@ -493,6 +496,79 @@ def get_multi_exchange_prices(symbol):
             result["spread_pct"] = (max(prices) - min(prices)) / result["consensus"] * 100
     return result
 
+def default_symbol_keyboard(prefix: str):
+    """دکمه‌های جفت پیش‌فرض در ۲ ردیف."""
+    row1 = [InlineKeyboardButton(s, callback_data=f"{prefix}:{s}") for s in DEFAULT_SYMBOLS[:3]]
+    row2 = [InlineKeyboardButton(s, callback_data=f"{prefix}:{s}") for s in DEFAULT_SYMBOLS[3:]]
+    return InlineKeyboardMarkup([row1, row2] if row2 else [row1])
+
+
+def safe_send_message(bot: Bot, chat_id, text, parse_mode="HTML", important=False):
+    """
+    ارسال با تلاش مجدد — برای وقتی تلگرام/دستگاه بسته است
+    پیام در صف سرور تلگرام می‌ماند و با باز شدن اپ می‌رسد.
+    """
+    for attempt in range(3):
+        try:
+            bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=parse_mode,
+                disable_notification=False,  # همیشه صدا/نوتیف سیستم
+            )
+            return True
+        except Exception as e:
+            print(f"send fail {attempt+1}:", e)
+            time.sleep(1.2 * (attempt + 1))
+    # ذخیره برای retry بعدی مانیتور
+    try:
+        data = load_json(NOTIFY_RETRY_FILE)
+        key = str(chat_id)
+        data.setdefault(key, [])
+        data[key].append({
+            "text": text[:3500],
+            "parse_mode": parse_mode,
+            "tries": 0,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "important": bool(important),
+        })
+        # حداکثر ۱۰ پیام pending per user
+        data[key] = data[key][-10:]
+        save_json(NOTIFY_RETRY_FILE, data)
+    except Exception as e:
+        print("retry queue:", e)
+    return False
+
+
+def flush_notify_retries(bot: Bot):
+    data = load_json(NOTIFY_RETRY_FILE)
+    changed = False
+    for uid_str, items in list(data.items()):
+        keep = []
+        for item in items:
+            try:
+                bot.send_message(
+                    chat_id=int(uid_str),
+                    text=item.get("text", ""),
+                    parse_mode=item.get("parse_mode") or "HTML",
+                    disable_notification=False,
+                )
+                changed = True
+            except Exception:
+                item["tries"] = int(item.get("tries", 0)) + 1
+                if item["tries"] < MAX_NOTIFY_RETRIES:
+                    keep.append(item)
+                else:
+                    changed = True
+        if keep:
+            data[uid_str] = keep
+        else:
+            data.pop(uid_str, None)
+            changed = True
+    if changed:
+        save_json(NOTIFY_RETRY_FILE, data)
+
+
 def get_current_price(symbol):
     multi = get_multi_exchange_prices(symbol)
     return multi["consensus"] or multi["binance"]
@@ -678,8 +754,13 @@ def format_onchain_html(oc):
 # -------------------- مانیتور: SL/TP + نوتیف + پولبک زون --------------------
 
 def monitor_positions(bot: Bot):
+    # آخرین قیمت واچ‌لیست برای تشخیص حرکت ناگهانی
+    wl_last = {}
     while True:
         try:
+            # صف پیام‌های ناموفق (وقتی تلگرام/دستگاه بسته بوده)
+            flush_notify_retries(bot)
+
             positions = load_json(POSITION_FILE)
             alerts = load_json(ALERT_STATE_FILE)
             for uid_str, pos in list(positions.items()):
@@ -697,19 +778,21 @@ def monitor_positions(bot: Bot):
                         close_position(uid)
                         clear_signal_lock(uid, symbol)
                         clear_pullback_zone(uid, symbol)
-                        try:
-                            bot.send_message(chat_id=uid, text=f"🛑 حد ضرر | <code>{esc(symbol)}</code> {pfmt(price)}", parse_mode="HTML")
-                        except Exception:
-                            pass
+                        safe_send_message(
+                            bot, uid,
+                            f"🛑 <b>حد ضرر فعال شد</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>\nپوزیشن بسته شد (ژورنال).",
+                            important=True,
+                        )
                         continue
                     if hit_tp:
                         close_position(uid)
                         clear_signal_lock(uid, symbol)
                         clear_pullback_zone(uid, symbol)
-                        try:
-                            bot.send_message(chat_id=uid, text=f"🎯 حد سود | <code>{esc(symbol)}</code> {pfmt(price)}", parse_mode="HTML")
-                        except Exception:
-                            pass
+                        safe_send_message(
+                            bot, uid,
+                            f"🎯 <b>حد سود فعال شد</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>\nپوزیشن بسته شد (ژورنال).",
+                            important=True,
+                        )
                         continue
                     if direction == "LONG":
                         danger = price <= entry - (entry - sl) * (1 - DANGER_PERCENT)
@@ -720,23 +803,26 @@ def monitor_positions(bot: Bot):
                         near_tp = price <= entry - (entry - tp) * 0.7
                         pullback = entry > 0 and (price - entry) / entry >= PULLBACK_ALERT_PCT and price < sl
                     if danger and not user_alerts.get("sl_warned"):
-                        try:
-                            bot.send_message(chat_id=uid, text=f"⚠️ نزدیک SL | <code>{esc(symbol)}</code> {pfmt(price)}", parse_mode="HTML")
-                            user_alerts["sl_warned"] = True
-                        except Exception:
-                            pass
+                        safe_send_message(
+                            bot, uid,
+                            f"⚠️ <b>نزدیک حد ضرر</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>\nSL: <code>{pfmt(sl)}</code>",
+                            important=True,
+                        )
+                        user_alerts["sl_warned"] = True
                     if near_tp and not user_alerts.get("tp_warned"):
-                        try:
-                            bot.send_message(chat_id=uid, text=f"🎯 نزدیک TP | <code>{esc(symbol)}</code> {pfmt(price)}", parse_mode="HTML")
-                            user_alerts["tp_warned"] = True
-                        except Exception:
-                            pass
+                        safe_send_message(
+                            bot, uid,
+                            f"🎯 <b>نزدیک حد سود</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>\nTP: <code>{pfmt(tp)}</code>",
+                            important=True,
+                        )
+                        user_alerts["tp_warned"] = True
                     if pullback and not user_alerts.get("pullback_warned"):
-                        try:
-                            bot.send_message(chat_id=uid, text=f"🔄 پولبک | <code>{esc(symbol)}</code> {pfmt(price)}", parse_mode="HTML")
-                            user_alerts["pullback_warned"] = True
-                        except Exception:
-                            pass
+                        safe_send_message(
+                            bot, uid,
+                            f"🔄 <b>پولبک روی پوزیشن</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>",
+                            important=False,
+                        )
+                        user_alerts["pullback_warned"] = True
                     alerts[uid_str] = user_alerts
                 except Exception as e:
                     print("Monitor pos:", e)
@@ -752,23 +838,20 @@ def monitor_positions(bot: Bot):
                     if not c_ts or was_notified(uid, pend["symbol"], c_ts):
                         continue
                     mark_notified(uid, pend["symbol"], c_ts)
-                    try:
-                        bot.send_message(
-                            chat_id=uid,
-                            text=(
-                                f"🔔 <b>نوتیف فوری — سیگنال پس از بسته شدن کندل ۴H</b>\n\n"
-                                f"<code>{esc(pend['symbol'])}</code> | <b>{esc(pend['direction'])}</b>\n"
-                                f"ورود پیشنهادی <code>{pfmt(pend['entry'])}</code>\n"
-                                f"SL <code>{pfmt(pend['sl'])}</code> | TP <code>{pfmt(pend['tp'])}</code>\n\n"
-                                f"📍 ترجیح: صبر برای پولبک به منطقه ورود (اگر تعریف شده).\n"
-                                f"⏱ فرصت واکنش داری — سفارش را خودت روی XT.com بزن.\n"
-                                f"⛔ ربات ورود خودکار نمی‌کند.\n"
-                                f"<code>/confirm</code> فقط ثبت ژورنال\n\n{DISCLAIMER}"
-                            ),
-                            parse_mode="HTML",
-                        )
-                    except Exception as e:
-                        print("Notify send:", e)
+                    safe_send_message(
+                        bot, uid,
+                        (
+                            f"🔔 <b>نوتیف فوری — سیگنال پس از بسته شدن کندل ۴H</b>\n\n"
+                            f"<code>{esc(pend['symbol'])}</code> | <b>{esc(pend['direction'])}</b>\n"
+                            f"ورود پیشنهادی <code>{pfmt(pend['entry'])}</code>\n"
+                            f"SL <code>{pfmt(pend['sl'])}</code> | TP <code>{pfmt(pend['tp'])}</code>\n\n"
+                            f"📍 ترجیح: صبر برای پولبک به منطقه ورود (اگر تعریف شده).\n"
+                            f"⏱ فرصت واکنش داری — سفارش را خودت روی XT.com بزن.\n"
+                            f"⛔ ربات ورود خودکار نمی‌کند.\n"
+                            f"<code>/confirm</code> فقط ثبت ژورنال\n\n{DISCLAIMER}"
+                        ),
+                        important=True,
+                    )
                 except Exception as e:
                     print("Pending notify:", e)
 
@@ -801,24 +884,21 @@ def monitor_positions(bot: Bot):
                         zone["hit_notified"] = True
                         pb_data[key] = zone
                         pb_changed = True
-                        try:
-                            bot.send_message(
-                                chat_id=uid,
-                                text=(
-                                    f"📍 <b>قیمت وارد منطقه پولبک شد</b>\n\n"
-                                    f"<code>{esc(symbol)}</code> | <b>{esc(zone['direction'])}</b>\n"
-                                    f"قیمت الان: <code>{pfmt(price)}</code>\n"
-                                    f"منطقه ورود: <code>{pfmt(zlo)}</code> – <code>{pfmt(zhi)}</code>\n"
-                                    f"Entry پیشنهادی: <code>{pfmt(zone['entry'])}</code>\n"
-                                    f"SL <code>{pfmt(zone['sl'])}</code> | TP <code>{pfmt(zone['tp'])}</code>\n\n"
-                                    f"⏱ فرصت ورود روی پولبک.\n"
-                                    f"⛔ ربات سفارش ثبت نمی‌کند — خودت روی XT.com اقدام کن.\n"
-                                    f"<code>/confirm</code> برای ثبت ژورنال"
-                                ),
-                                parse_mode="HTML",
-                            )
-                        except Exception as e:
-                            print("Pullback notify:", e)
+                        safe_send_message(
+                            bot, uid,
+                            (
+                                f"📍 <b>قیمت وارد منطقه پولبک شد</b>\n\n"
+                                f"<code>{esc(symbol)}</code> | <b>{esc(zone['direction'])}</b>\n"
+                                f"قیمت الان: <code>{pfmt(price)}</code>\n"
+                                f"منطقه ورود: <code>{pfmt(zlo)}</code> – <code>{pfmt(zhi)}</code>\n"
+                                f"Entry پیشنهادی: <code>{pfmt(zone['entry'])}</code>\n"
+                                f"SL <code>{pfmt(zone['sl'])}</code> | TP <code>{pfmt(zone['tp'])}</code>\n\n"
+                                f"⏱ فرصت ورود روی پولبک.\n"
+                                f"⛔ ربات سفارش ثبت نمی‌کند — خودت روی XT.com اقدام کن.\n"
+                                f"<code>/confirm</code> برای ثبت ژورنال"
+                            ),
+                            important=True,
+                        )
                 except Exception as e:
                     print("PB zone check:", e)
             if pb_changed:
@@ -838,14 +918,11 @@ def monitor_positions(bot: Bot):
                         target, cond = float(a["target"]), a.get("condition", "above")
                         triggered = (cond == "above" and price >= target) or (cond == "below" and price <= target)
                         if triggered:
-                            try:
-                                bot.send_message(
-                                    chat_id=int(uid_str),
-                                    text=f"🚨 هشدار قیمت | <code>{esc(a['symbol'])}</code> → <code>{pfmt(price)}</code>",
-                                    parse_mode="HTML",
-                                )
-                            except Exception:
-                                pass
+                            safe_send_message(
+                                bot, int(uid_str),
+                                f"🚨 <b>هشدار قیمت</b>\n<code>{esc(a['symbol'])}</code> → <code>{pfmt(price)}</code>",
+                                important=True,
+                            )
                             changed = True
                         else:
                             remaining.append(a)
@@ -854,6 +931,44 @@ def monitor_positions(bot: Bot):
                 all_alerts[uid_str] = remaining
             if changed:
                 save_json(PRICE_ALERTS_FILE, all_alerts)
+
+            # مانیتور واچ‌لیست — حرکت ناگهانی حتی وقتی اپ بسته است
+            try:
+                wl_all = load_json(WATCHLIST_FILE)
+                for uid_str, symbols in list(wl_all.items()):
+                    uid = int(uid_str)
+                    for sym in symbols or []:
+                        px = get_current_price(sym)
+                        if px is None:
+                            continue
+                        key = f"{uid_str}:{sym}"
+                        prev = wl_last.get(key)
+                        wl_last[key] = px
+                        if prev and prev > 0:
+                            move = abs(px - prev) / prev * 100
+                            if move >= WATCHLIST_MOVE_PCT:
+                                direction = "↑" if px > prev else "↓"
+                                # جلوگیری از اسپم: فقط اگر از آخرین نوتیف مشابه گذشته باشد در alert_state
+                                ua = alerts.get(uid_str, {})
+                                stamp_key = f"wl_move_{sym}"
+                                last_ts = ua.get(stamp_key)
+                                now_ts = time.time()
+                                if not last_ts or (now_ts - float(last_ts)) > 900:  # ۱۵ دقیقه
+                                    safe_send_message(
+                                        bot, uid,
+                                        (
+                                            f"📡 <b>حرکت واچ‌لیست</b>\n"
+                                            f"<code>{esc(sym)}</code> {direction} <code>{pfmt(px)}</code>\n"
+                                            f"تغییر ≈ <code>{move:.2f}%</code> از اسکن قبل\n"
+                                            f"<code>/predict {esc(sym)}</code> برای تحلیل"
+                                        ),
+                                        important=True,
+                                    )
+                                    ua[stamp_key] = now_ts
+                                    alerts[uid_str] = ua
+                                    save_json(ALERT_STATE_FILE, alerts)
+            except Exception as e:
+                print("Watchlist monitor:", e)
         except Exception as e:
             print("Monitor loop:", e)
         time.sleep(MONITOR_INTERVAL)
@@ -1482,6 +1597,99 @@ def detect_demand_supply_zones(df, lookback=40):
         if h2 < l0 and (l0 - h2) >= atr * 0.15:
             zones.append({"type": "fvg_bear", "low": h2, "high": l0, "index": i})
     return zones[-5:]
+
+
+def detect_rbr_dbr_volume(df, lookback=50):
+    """
+    Rally-Base-Rally / Drop-Base-Drop با تأیید حجم:
+    پایه با حجم بالا + ریتست با حجم پایین = تقاضای نهادی محتمل.
+    """
+    out = {"ok": False, "pattern": None, "direction": None, "zone": None, "note": None}
+    if df is None or len(df) < lookback or "volume" not in df.columns:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    vol = sub["volume"].values
+    closes = sub["close"].values
+    highs = sub["high"].values
+    lows = sub["low"].values
+    n = len(sub)
+    # تقسیم به سه بخش تقریبی: impulse1 | base | impulse2
+    a, b = n // 3, 2 * n // 3
+    seg1, base, seg2 = closes[:a], closes[a:b], closes[b:]
+    vol1, vol_base, vol2 = vol[:a], vol[a:b], vol[b:]
+    if len(seg1) < 5 or len(base) < 4 or len(seg2) < 5:
+        return out
+    move1 = float(seg1[-1] - seg1[0])
+    move2 = float(seg2[-1] - seg2[0])
+    base_range = float(max(highs[a:b]) - min(lows[a:b]))
+    avg_vol_base = float(np.mean(vol_base)) if len(vol_base) else 0
+    avg_vol1 = float(np.mean(vol1)) if len(vol1) else 1
+    # ریتست: کندل‌های آخر پایه حجم کمتر از پایه اولیه
+    late_base_vol = float(np.mean(vol_base[-max(2, len(vol_base)//3):])) if len(vol_base) >= 3 else avg_vol_base
+    early_base_vol = float(np.mean(vol_base[:max(2, len(vol_base)//3)])) if len(vol_base) >= 3 else avg_vol_base
+    zone_low = float(min(lows[a:b]))
+    zone_high = float(max(highs[a:b]))
+    # RBR: rally + base فشرده + rally، حجم پایه بالا و ریتست کم‌حجم
+    if move1 > atr * 1.2 and move2 > atr * 0.8 and base_range < abs(move1) * 0.55:
+        if early_base_vol >= avg_vol1 * 0.9 and late_base_vol <= early_base_vol * 0.85:
+            out.update({
+                "ok": True, "pattern": "RBR", "direction": "bullish",
+                "zone": (zone_low, zone_high),
+                "note": f"Rally-Base-Rally | Demand {pfmt(zone_low)}–{pfmt(zone_high)} | ریتست کم‌حجم",
+            })
+            return out
+    # DBD
+    if move1 < -atr * 1.2 and move2 < -atr * 0.8 and base_range < abs(move1) * 0.55:
+        if early_base_vol >= avg_vol1 * 0.9 and late_base_vol <= early_base_vol * 0.85:
+            out.update({
+                "ok": True, "pattern": "DBD", "direction": "bearish",
+                "zone": (zone_low, zone_high),
+                "note": f"Drop-Base-Drop | Supply {pfmt(zone_low)}–{pfmt(zone_high)} | ریتست کم‌حجم",
+            })
+            return out
+    # DBR (برگشت تقاضا)
+    if move1 < -atr * 1.2 and move2 > atr * 1.0 and base_range < abs(move1) * 0.6:
+        out.update({
+            "ok": True, "pattern": "DBR", "direction": "bullish",
+            "zone": (zone_low, zone_high),
+            "note": f"Drop-Base-Rally | Demand {pfmt(zone_low)}–{pfmt(zone_high)}",
+        })
+        return out
+    # RBD
+    if move1 > atr * 1.2 and move2 < -atr * 1.0 and base_range < abs(move1) * 0.6:
+        out.update({
+            "ok": True, "pattern": "RBD", "direction": "bearish",
+            "zone": (zone_low, zone_high),
+            "note": f"Rally-Base-Drop | Supply {pfmt(zone_low)}–{pfmt(zone_high)}",
+        })
+    return out
+
+
+def ma200_bias(df, price):
+    """بایاس نسبت به SMA200 / EMA50."""
+    if df is None or len(df) < 50:
+        return None
+    notes = []
+    try:
+        if "sma200" in df.columns and pd.notna(df["sma200"].iloc[-1]):
+            s200 = float(df["sma200"].iloc[-1])
+            if price > s200:
+                notes.append(f"بالای SMA200 ({pfmt(s200)})")
+            else:
+                notes.append(f"زیر SMA200 ({pfmt(s200)})")
+        if "ema50" in df.columns and pd.notna(df["ema50"].iloc[-1]):
+            e50 = float(df["ema50"].iloc[-1])
+            notes.append(f"EMA50={pfmt(e50)}")
+        if "ema20" in df.columns and pd.notna(df["ema20"].iloc[-1]):
+            e20 = float(df["ema20"].iloc[-1])
+            notes.append(f"EMA20={pfmt(e20)}")
+    except Exception:
+        return None
+    return " | ".join(notes) if notes else None
+
 
 def detect_wyckoff_phase(df, lookback=50):
     """
@@ -2664,7 +2872,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "سیگنال سوئینگ: بعد از بسته شدن کندل ۴H.\n"
         "⚡ اسکالپ: <code>/scalp</code> روی ۵m / ۱۵m / ۳۰m با فیلتر HTF.\n"
         "🔔 Pre-Alert + پولبک + نمودار Entry + مونت‌کارلو.\n"
-        f"جفت‌های پیش‌فرض: <code>{DEFAULT_SYMBOLS[0]}</code> و <code>{DEFAULT_SYMBOLS[1]}</code>\n"
+        f"جفت‌های پیش‌فرض: <code>{'</code> · <code>'.join(DEFAULT_SYMBOLS)}</code>\n"
+        "🔔 هشدارها حتی با بسته بودن اپ تلگرام ارسال می‌شوند (نوتیف سیستم).\n"
         "ثبت فقط با <code>/confirm</code>.\n\n"
         "<code>/predict</code> <code>/scalp</code> <code>/nds</code> <code>/onchain</code> <code>/market</code>\n"
         "<code>/confirm</code> <code>/position</code> <code>/close</code>\n"
@@ -3012,15 +3221,11 @@ async def nds_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     # بدون آرگومان → پرسش پیش‌فرض
     if not context.args:
-        keyboard = [
-            [
-                InlineKeyboardButton("BTCUSDT", callback_data="nds:BTCUSDT"),
-                InlineKeyboardButton("QNTUSDT", callback_data="nds:QNTUSDT"),
-            ]
-        ]
         await update.message.reply_text(
-            "کدام جفت‌ارز پیش‌فرض را برای NDS تحلیل کنم؟",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            "کدام جفت‌ارز پیش‌فرض را برای NDS تحلیل کنم؟\n"
+            + " · ".join(f"<code>{s}</code>" for s in DEFAULT_SYMBOLS),
+            reply_markup=default_symbol_keyboard("nds"),
+            parse_mode="HTML",
         )
         return
     symbol = context.args[0].upper()
@@ -3071,18 +3276,13 @@ async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     args = context.args
-    # بدون نماد → پرسش پیش‌فرض BTC / QNT
+    # بدون نماد → پرسش پیش‌فرض‌ها
     if not args:
-        keyboard = [
-            [
-                InlineKeyboardButton("BTCUSDT", callback_data="predict:BTCUSDT"),
-                InlineKeyboardButton("QNTUSDT", callback_data="predict:QNTUSDT"),
-            ]
-        ]
         await update.message.reply_text(
             "کدام جفت‌ارز پیش‌فرض را تحلیل کنم؟\n"
-            f"(یا بنویس: <code>/predict BTCUSDT</code> / <code>/predict QNTUSDT</code>)",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            + " · ".join(f"<code>{s}</code>" for s in DEFAULT_SYMBOLS)
+            + "\n(یا بنویس: <code>/predict SYMBOL</code>)",
+            reply_markup=default_symbol_keyboard("predict"),
             parse_mode="HTML",
         )
         return
@@ -3182,6 +3382,8 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         hidden_div = detect_hidden_divergence(df_4h, lookback=40)
         bos_choch = detect_bos_choch(df_4h, lookback=40)
         pa_trigger = detect_pa_trigger(df_4h, lookback=8)
+        rbr = detect_rbr_dbr_volume(df_4h, lookback=50)
+        ma_note = ma200_bias(df_4h, float(df_4h["close"].iloc[-1]))
 
         rets = np.diff(np.log(df_4h["close"].values[-80:]))
         mu, sigma = float(np.mean(rets)), float(np.std(rets))
@@ -3307,6 +3509,18 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 reasons.append(pa_trigger.get("note"))
             else:
                 reasons.append(pa_trigger.get("note") or pa_trigger.get("pattern"))
+        # RBR/DBR + حجم
+        if rbr and rbr.get("ok"):
+            if rbr.get("direction") == "bullish" and higher == "صعودی":
+                score = min(100, score + 5)
+                reasons.append(rbr.get("note"))
+            elif rbr.get("direction") == "bearish" and higher == "نزولی":
+                score = min(100, score + 5)
+                reasons.append(rbr.get("note"))
+            else:
+                reasons.append(rbr.get("note") or rbr.get("pattern"))
+        if ma_note:
+            reasons.append(f"MA: {ma_note}")
 
         onchain = None
         if symbol in ("BTCUSDT", "BTCUSD", "BTC"):
@@ -3562,6 +3776,10 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             detail2 += f"\n📐 <b>ریتست</b>: {esc(retest_pat.get('note'))}"
         if wolfe and wolfe.get("ok"):
             detail2 += f"\n🌊 <b>Wolfe</b>: {esc(wolfe.get('note'))}"
+        if rbr and rbr.get("ok"):
+            detail2 += f"\n📦 <b>RBR/DBR</b>: {esc(rbr.get('note'))}"
+        if ma_note:
+            detail2 += f"\n📏 <b>MA</b>: {esc(ma_note)}"
         await update.message.reply_text(detail2, parse_mode="HTML")
 
         # مونت‌کارلو در متن پاسخ
@@ -3643,15 +3861,14 @@ async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not symbol:
         context.user_data["scalp_wait_symbol"] = True
         context.user_data.pop("scalp_wait_tf", None)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("BTCUSDT", callback_data="scalp_sym:BTCUSDT"),
-             InlineKeyboardButton("QNTUSDT", callback_data="scalp_sym:QNTUSDT")],
-        ])
+        row1 = [InlineKeyboardButton(s, callback_data=f"scalp_sym:{s}") for s in DEFAULT_SYMBOLS[:3]]
+        row2 = [InlineKeyboardButton(s, callback_data=f"scalp_sym:{s}") for s in DEFAULT_SYMBOLS[3:]]
+        kb = InlineKeyboardMarkup([row1, row2] if row2 else [row1])
         await update.message.reply_text(
             "⚡ <b>اسکالپ کوتاه‌مدت</b>\n"
-            "جفت‌ارز را بفرست (مثلاً <code>BTCUSDT</code>)\n"
-            "یا از دکمه‌ها انتخاب کن:\n\n"
-            "سلسله‌مراتب ورود:\n"
+            "جفت‌ارز را بفرست یا از دکمه‌ها انتخاب کن:\n"
+            + " · ".join(f"<code>{s}</code>" for s in DEFAULT_SYMBOLS)
+            + "\n\nسلسله‌مراتب ورود:\n"
             "• ۵m ← تحلیل ۱H (+۴H)\n"
             "• ۱۵m ← تحلیل ۴H\n"
             "• ۳۰m ← تحلیل ۴H (+۱H)\n"
@@ -3823,6 +4040,8 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         hidden_div = detect_hidden_divergence(df, lookback=36)
         bos_choch = detect_bos_choch(df, lookback=36)
         pa_trigger = detect_pa_trigger(df, lookback=8)
+        rbr = detect_rbr_dbr_volume(df, lookback=45)
+        ma_note = ma200_bias(df, signal_price)
 
         # امتیاز پایه + هم‌راستایی HTF
         multi_nds = {tf: geo}
@@ -3911,6 +4130,17 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
                 reasons.append(pa_trigger.get("note"))
             else:
                 reasons.append(pa_trigger.get("note") or pa_trigger.get("pattern"))
+        if rbr and rbr.get("ok"):
+            if rbr.get("direction") == "bullish" and primary_bias == "صعودی":
+                score = min(100, score + 5)
+                reasons.append(rbr.get("note"))
+            elif rbr.get("direction") == "bearish" and primary_bias == "نزولی":
+                score = min(100, score + 5)
+                reasons.append(rbr.get("note"))
+            else:
+                reasons.append(rbr.get("note") or rbr.get("pattern"))
+        if ma_note:
+            reasons.append(f"MA: {ma_note}")
 
         # سشن ضعیف → آستانه بالاتر
         min_score_now = SCALP_MIN_SCORE
@@ -4075,6 +4305,10 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
             detail2 += f"\n🏗 <b>BOS/CHoCH</b>: {esc(bos_choch.get('note'))}"
         if pa_trigger and pa_trigger.get("ok"):
             detail2 += f"\n🕯 <b>تریگر PA</b>: {esc(pa_trigger.get('note'))}"
+        if rbr and rbr.get("ok"):
+            detail2 += f"\n📦 <b>RBR/DBR</b>: {esc(rbr.get('note'))}"
+        if ma_note:
+            detail2 += f"\n📏 <b>MA</b>: {esc(ma_note)}"
         await msg.reply_text(detail2, parse_mode="HTML")
 
         mc_label = {"5m": "~30–60د", "15m": "~1–2س", "30m": "~2–3س"}.get(tf, tf)
