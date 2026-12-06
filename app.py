@@ -1067,6 +1067,103 @@ def nearby_fibs(fibs, price, max_n=4):
     items = sorted(fibs.items(), key=lambda x: abs(float(x[1]) - price))
     return dict(items[:max_n])
 
+
+def fib_retracement_context(price, fibs):
+    """
+    تفسیر قدرت اصلاح فیبو (بر اساس تصویر استاندارد):
+    • نزدیک ۳۸٫۲٪ → اصلاح کم = روند قوی
+    • نزدیک ۵۰٪ → روند نرمال
+    • نزدیک ۶۱٫۸٪ → روند ضعیف / اصلاح عمیق
+    • نزدیک ۱۰۰٪ → هشدار برگشت ساختاری
+    """
+    if not fibs or price is None:
+        return None
+    levels = []
+    for k in ("0.382", "0.5", "0.618", "0.786", "1.0"):
+        if k in fibs:
+            levels.append((k, float(fibs[k])))
+    if not levels:
+        return None
+    nearest_k, nearest_v = min(levels, key=lambda x: abs(x[1] - price))
+    dist_pct = abs(nearest_v - price) / price * 100 if price else 999
+    if dist_pct > 1.8:
+        return None
+    meaning = {
+        "0.382": "اصلاح کم → روند قوی (ادامه محتمل‌تر)",
+        "0.5": "اصلاح نرمال → روند متوسط",
+        "0.618": "اصلاح عمیق → روند ضعیف‌تر / احتیاط",
+        "0.786": "نزدیک اتمام اصلاح یا ضعف روند",
+        "1.0": "لمس ۱۰۰٪ → هشدار برگشت ساختاری",
+    }.get(nearest_k, "")
+    return {
+        "level": nearest_k,
+        "price": nearest_v,
+        "dist_pct": round(dist_pct, 2),
+        "note": f"فیبو {nearest_k} @ {pfmt(nearest_v)} | {meaning}",
+    }
+
+
+def detect_pitchfork(df, lookback=60):
+    """
+    چنگال اندروز ساده با ۳ لنگر سوئینگ (P1→P2→P3).
+    خط میانه + دو بال؛ فقط برای هم‌راستایی سطوح.
+    """
+    out = {
+        "ok": False, "p1": None, "p2": None, "p3": None,
+        "median": None, "upper": None, "lower": None, "note": None,
+    }
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.5)
+    if len(nodes) < 3:
+        return out
+    # سه نقطه آخر متناوب
+    pts = nodes[-5:]
+    if len(pts) < 3:
+        return out
+    # انتخاب: low-high-low یا high-low-high
+    p1, p2, p3 = pts[-3], pts[-2], pts[-1]
+    if p1["type"] == p2["type"] or p2["type"] == p3["type"]:
+        # اجبار به سه نقطه با فاصله
+        p1, p2, p3 = nodes[-3], nodes[-2], nodes[-1]
+    x1, y1 = float(p1["index"]), float(p1["price"])
+    x2, y2 = float(p2["index"]), float(p2["price"])
+    x3, y3 = float(p3["index"]), float(p3["price"])
+    # نقطه میانی بازوی ۱-۲
+    mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    # شیب خط میانه از mid(1-2) به P3 تقریب؛ استاندارد: از mid به موازات
+    # خط میانه: از mid از طریق جهت P3
+    # ساده‌سازی: median در x فعلی = درون‌یابی خط mid→P3 و موازی از P1/P2
+    n = len(sub) - 1
+    if abs(x3 - mx) < 1e-9:
+        return out
+    slope = (y3 - my) / (x3 - mx)
+    # در ایندکس آخر
+    median_now = my + slope * (n - mx)
+    # فاصله عمودی P1 از خط میانه برای بال‌ها
+    med_at_p1 = my + slope * (x1 - mx)
+    half = abs(y1 - med_at_p1)
+    if half <= 0:
+        half = abs(y2 - (my + slope * (x2 - mx)))
+    upper_now = median_now + half
+    lower_now = median_now - half
+    price = float(sub["close"].iloc[-1])
+    pos = "بالای میانه" if price > median_now else "زیر میانه"
+    out.update({
+        "ok": True,
+        "p1": y1, "p2": y2, "p3": y3,
+        "median": float(median_now),
+        "upper": float(upper_now),
+        "lower": float(lower_now),
+        "note": (
+            f"Pitchfork | میانه <code>{pfmt(median_now)}</code> | "
+            f"بالا <code>{pfmt(upper_now)}</code> | پایین <code>{pfmt(lower_now)}</code> | قیمت {pos}"
+        ),
+    })
+    return out
+
+
 # ===================== Stop Hunt + هارمونیک (هم‌راستایی) =====================
 
 def detect_equal_levels(df, lookback=40, tol_pct=0.12):
@@ -1732,7 +1829,7 @@ def detect_wyckoff_phase(df, lookback=50):
     return out
 
 def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_levels=None, corrective=None, liquidity=None,
-                        rectangle=None, wick_rej=None, demand_zones=None, wyckoff=None):
+                        rectangle=None, wick_rej=None, demand_zones=None, wyckoff=None, pitchfork=None, fib_ctx=None):
     lines = ["📐 <b>سطوح پیش‌رو (۴H بسته‌شده)</b>"]
     last = df.iloc[-1]
     for name, key in [("SMA20", "sma20"), ("SMA50", "sma50"), ("SMA200", "sma200"),
@@ -1754,6 +1851,10 @@ def format_levels_block(price, df, fibs, geo, stop_hunt=None, harmonic=None, eq_
             lines.append(f"• فیبو↑ {k}: <code>{pfmt(v)}</code> ({(v - price) / price * 100:+.2f}%)")
         for k, v in below:
             lines.append(f"• فیبو↓ {k}: <code>{pfmt(v)}</code> ({(v - price) / price * 100:+.2f}%)")
+    if fib_ctx and fib_ctx.get("note"):
+        lines.append(f"• 📊 تفسیر فیبو: {esc(fib_ctx['note'])}")
+    if pitchfork and pitchfork.get("ok"):
+        lines.append(f"\n🍴 <b>Pitchfork</b>: {pitchfork.get('note')}")
     if geo.get("level_864"):
         lv = float(geo["level_864"])
         lines.append(f"• ۸۶٫۴٪: <code>{pfmt(lv)}</code> ({(lv - price) / price * 100:+.2f}%)")
@@ -3647,6 +3748,17 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         reward_usd = abs(tp - entry) / entry * margin * lev if entry and tp else 0
         rr = reward_usd / risk_usd if risk_usd > 0 else 0
         fibs = calc_fib(df_4h)
+        fib_ctx = fib_retracement_context(signal_price, fibs)
+        pitchfork = detect_pitchfork(df_4h, lookback=60)
+        if fib_ctx:
+            if fib_ctx.get("level") in ("0.382", "0.5") and higher == "صعودی":
+                reasons.append(fib_ctx["note"])
+            elif fib_ctx.get("level") in ("0.382", "0.5") and higher == "نزولی":
+                reasons.append(fib_ctx["note"])
+            elif fib_ctx.get("level") in ("0.618", "0.786", "1.0"):
+                risks.append(fib_ctx["note"])
+        if pitchfork and pitchfork.get("ok"):
+            reasons.append(f"Pitchfork میانه {pfmt(pitchfork['median'])}")
 
         pb_zone = None
         if is_strong and direction:
@@ -3726,6 +3838,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 corrective=corrective, liquidity=liquidity,
                 rectangle=rectangle, wick_rej=wick_rej,
                 demand_zones=demand_zones, wyckoff=wyckoff,
+                pitchfork=pitchfork, fib_ctx=fib_ctx,
             )
         )
         if is_strong and pb_zone:
@@ -4036,6 +4149,8 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         retest_pat = detect_retest_patterns(df, lookback=45)
         wolfe = detect_wolfe_hint(df, lookback=36)
         fibs = calc_fib(df)
+        fib_ctx = fib_retracement_context(signal_price, fibs)
+        pitchfork = detect_pitchfork(df, lookback=50)
         obs = detect_order_blocks(df)
         hidden_div = detect_hidden_divergence(df, lookback=36)
         bos_choch = detect_bos_choch(df, lookback=36)
@@ -4273,6 +4388,7 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
                 corrective=corrective, liquidity=liquidity,
                 rectangle=rectangle, wick_rej=wick_rej,
                 demand_zones=demand_zones, wyckoff=wyckoff,
+                pitchfork=pitchfork, fib_ctx=fib_ctx,
             )
         )
         await msg.reply_text(detail1, parse_mode="HTML")
@@ -4333,6 +4449,8 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
                 f"۳) <b>حد ضرر:</b> <code>{pfmt(sl)}</code>\n"
                 f"   • پشت ساختار / نقدینگی جاروب‌شده\n"
                 f"۴) <b>حد سود:</b> <code>{pfmt(tp)}</code> (حداقل ۱:{MIN_RR})\n"
+                f"۵) <b>مدیریت:</b> نزدیک TP می‌توانی بخشی را ببندی؛ SL را به نقطه سر به سر منتقل کن — بدون امید واهی.\n"
+                f"۶) <b>RSI تنها کافی نیست</b>؛ فقط با NDS + ساختار + حجم معنا دارد.\n"
                 f"۵) <b>ریسک دلاری تقریبی:</b> <code>{risk_usd:.2f}$</code> | سود تقریبی: <code>{reward_usd:.2f}$</code>\n"
                 f"۶) <b>R:R:</b> 1:{rr:.1f}\n\n"
                 f"<b>اما و اگرها</b>\n"
