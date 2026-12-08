@@ -59,6 +59,7 @@ MAX_NOTIFY_RETRIES = 5
 
 USERS_FILE = "users.json"
 JOURNAL_FILE = "journal.json"
+COUNCIL_STATS_FILE = "council_stats.json"
 POSITION_FILE = "position.json"
 ALERT_STATE_FILE = "alert_state.json"
 PENDING_FILE = "pending_signal.json"
@@ -231,25 +232,90 @@ def effective_min_score(session):
 def get_open_position(uid):
     return load_json(POSITION_FILE).get(str(uid))
 
-def set_open_position(uid, symbol, direction, entry, sl, tp):
+def set_open_position(uid, symbol, direction, entry, sl, tp, meta=None):
     data = load_json(POSITION_FILE)
-    data[str(uid)] = {
+    row = {
         "symbol": symbol, "direction": direction, "entry": entry, "sl": sl, "tp": tp,
         "opened_at": datetime.now(timezone.utc).isoformat(), "manual_confirm": True,
     }
+    if meta and isinstance(meta, dict):
+        row["meta"] = meta
+    data[str(uid)] = row
     save_json(POSITION_FILE, data)
 
 def close_position(uid):
     data = load_json(POSITION_FILE)
     if str(uid) in data:
-        del data[str(uid)]
+        pos = data.pop(str(uid))
         save_json(POSITION_FILE, data)
         alerts = load_json(ALERT_STATE_FILE)
         if str(uid) in alerts:
             del alerts[str(uid)]
             save_json(ALERT_STATE_FILE, alerts)
-        return True
-    return False
+        return pos
+    return None
+
+
+def append_journal_trade(uid, symbol, direction, entry, exit_p, pnl, note="", meta=None):
+    journal = load_json(JOURNAL_FILE)
+    trades = journal.get(str(uid), [])
+    row = {
+        "time": datetime.now(timezone.utc).isoformat(),
+        "symbol": symbol, "direction": direction,
+        "entry": entry, "exit": exit_p, "pnl": pnl, "note": note or "",
+    }
+    if meta and isinstance(meta, dict):
+        row["meta"] = meta
+    trades.append(row)
+    journal[str(uid)] = trades[-500:]  # سقف جلوگیری از رشد بی‌نهایت
+    save_json(JOURNAL_FILE, journal)
+    return row
+
+
+def record_council_event(uid, event):
+    """ثبت رویداد شورا برای /councilstats (سیگنال، وتو، نتیجه)."""
+    data = load_json(COUNCIL_STATS_FILE)
+    key = str(uid)
+    data.setdefault(key, [])
+    event = dict(event or {})
+    event.setdefault("ts", datetime.now(timezone.utc).isoformat())
+    data[key].append(event)
+    data[key] = data[key][-300:]
+    save_json(COUNCIL_STATS_FILE, data)
+
+
+def finalize_position_outcome(uid, pos, exit_price, reason):
+    """
+    بستن پوزیشن + ژورنال خودکار + به‌روزرسانی آمار شورا.
+    reason: SL | TP | manual
+    """
+    if not pos:
+        return None
+    symbol = pos.get("symbol")
+    direction = pos.get("direction")
+    entry = float(pos.get("entry") or 0)
+    exit_p = float(exit_price)
+    if direction == "LONG":
+        pnl_pct = (exit_p - entry) / entry * 100 if entry else 0
+    else:
+        pnl_pct = (entry - exit_p) / entry * 100 if entry else 0
+    meta = pos.get("meta") or {}
+    note = f"auto:{reason}"
+    append_journal_trade(uid, symbol, direction, entry, exit_p, round(pnl_pct, 3), note=note, meta=meta)
+    win = pnl_pct > 0
+    record_council_event(uid, {
+        "type": "outcome",
+        "symbol": symbol,
+        "direction": direction,
+        "result": "win" if win else "loss",
+        "reason": reason,
+        "pnl_pct": round(pnl_pct, 3),
+        "consensus": meta.get("consensus"),
+        "score": meta.get("score"),
+        "gate_ok": meta.get("gate_ok"),
+        "votes_summary": meta.get("votes_summary"),
+    })
+    return {"pnl_pct": pnl_pct, "win": win, "symbol": symbol, "direction": direction}
 
 def set_pending_signal(uid, data):
     all_p = load_json(PENDING_FILE)
@@ -775,22 +841,26 @@ def monitor_positions(bot: Bot):
                     hit_sl = (direction == "LONG" and price <= sl) or (direction == "SHORT" and price >= sl)
                     hit_tp = (direction == "LONG" and price >= tp) or (direction == "SHORT" and price <= tp)
                     if hit_sl:
+                        outcome = finalize_position_outcome(uid, pos, price, "SL")
                         close_position(uid)
                         clear_signal_lock(uid, symbol)
                         clear_pullback_zone(uid, symbol)
+                        pnl_txt = f" | PnL {outcome['pnl_pct']:+.2f}%" if outcome else ""
                         safe_send_message(
                             bot, uid,
-                            f"🛑 <b>حد ضرر فعال شد</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>\nپوزیشن بسته شد (ژورنال).",
+                            f"🛑 <b>حد ضرر فعال شد</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>{pnl_txt}\nژورنال + آمار شورا ثبت شد.",
                             important=True,
                         )
                         continue
                     if hit_tp:
+                        outcome = finalize_position_outcome(uid, pos, price, "TP")
                         close_position(uid)
                         clear_signal_lock(uid, symbol)
                         clear_pullback_zone(uid, symbol)
+                        pnl_txt = f" | PnL {outcome['pnl_pct']:+.2f}%" if outcome else ""
                         safe_send_message(
                             bot, uid,
-                            f"🎯 <b>حد سود فعال شد</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>\nپوزیشن بسته شد (ژورنال).",
+                            f"🎯 <b>حد سود فعال شد</b>\n<code>{esc(symbol)}</code> @ <code>{pfmt(price)}</code>{pnl_txt}\nژورنال + آمار شورا ثبت شد.",
                             important=True,
                         )
                         continue
@@ -3182,7 +3252,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "سیگنال سوئینگ: بعد از بسته شدن کندل ۴H.\n"
         "⚡ اسکالپ: <code>/scalp</code> روی ۵m / ۱۵m / ۳۰m با فیلتر HTF.\n"
         "🔔 Pre-Alert + پولبک + نمودار Entry + مونت‌کارلو.\n"
-        "🏛 شورای تحلیل آزمایشی (۹ عامل + Risk Gate) داخل <code>/predict</code>.\n"
+        "🏛 شورای تحلیل آزمایشی داخل <code>/predict</code> | آمار: <code>/councilstats</code>\n"
+        "ژورنال خودکار با SL/TP | ثبت دستی: <code>/confirm</code>\n"
         f"جفت‌های پیش‌فرض: <code>{'</code> · <code>'.join(DEFAULT_SYMBOLS)}</code>\n"
         "🔔 هشدارها حتی با بسته بودن اپ تلگرام ارسال می‌شوند (نوتیف سیستم).\n"
         "ثبت فقط با <code>/confirm</code>.\n\n"
@@ -3364,13 +3435,26 @@ async def confirm_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if get_open_position(uid):
         await update.message.reply_text("پوزیشن باز دارید.")
         return
-    set_open_position(uid, pending["symbol"], pending["direction"], pending["entry"], pending["sl"], pending["tp"])
+    meta = pending.get("meta") or {}
+    set_open_position(
+        uid, pending["symbol"], pending["direction"], pending["entry"], pending["sl"], pending["tp"],
+        meta=meta,
+    )
     clear_pending_signal(uid)
     clear_pullback_zone(uid, pending["symbol"])
+    record_council_event(uid, {
+        "type": "confirmed",
+        "symbol": pending["symbol"],
+        "direction": pending["direction"],
+        "consensus": meta.get("consensus"),
+        "score": meta.get("score"),
+        "gate_ok": meta.get("gate_ok"),
+    })
     await update.message.reply_text(
         f"✅ ثبت دستی\n<code>{esc(pending['symbol'])}</code> {esc(pending['direction'])}\n"
         f"ورود {pfmt(pending['entry'])} | SL {pfmt(pending['sl'])} | TP {pfmt(pending['tp'])}\n"
-        f"سفارش صرافی با خودتان است.",
+        f"سفارش صرافی با خودتان است.\n"
+        f"با رسیدن به SL/TP ژورنال خودکار می‌شود.",
         parse_mode="HTML",
     )
 
@@ -3422,17 +3506,26 @@ async def log_trade(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pnl = float(context.args[4]) if len(context.args) >= 5 else 0.0
         journal = load_json(JOURNAL_FILE)
         trades = journal.get(str(uid), [])
-        trades.append({
-            "time": datetime.now(timezone.utc).isoformat(), "symbol": symbol, "direction": direction,
-            "entry": entry, "exit": exit_p, "pnl": pnl, "note": " ".join(context.args[5:]) if len(context.args) > 5 else "",
-        })
-        journal[str(uid)] = trades
-        save_json(JOURNAL_FILE, journal)
+        note = " ".join(context.args[5:]) if len(context.args) > 5 else "manual_log"
+        pos = get_open_position(uid)
+        meta = (pos or {}).get("meta") if pos else None
+        append_journal_trade(uid, symbol, direction, entry, exit_p, pnl, note=note, meta=meta)
+        if pos:
+            record_council_event(uid, {
+                "type": "outcome",
+                "symbol": symbol,
+                "direction": direction,
+                "result": "win" if float(pnl) > 0 else "loss",
+                "reason": "manual_log",
+                "pnl_pct": float(pnl),
+                "consensus": (meta or {}).get("consensus"),
+                "score": (meta or {}).get("score"),
+            })
         close_position(uid)
         clear_pending_signal(uid)
         clear_signal_lock(uid, symbol)
         clear_pullback_zone(uid, symbol)
-        await update.message.reply_text(f"✅ PnL {pnl}")
+        await update.message.reply_text(f"✅ PnL {pnl} | ژورنال ثبت شد")
     except Exception as e:
         await update.message.reply_text(f"خطا: {esc(str(e)[:80])}")
 
@@ -3479,14 +3572,81 @@ async def close_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ دسترسی ندارید.")
         return
     pos = get_open_position(uid)
-    if close_position(uid):
-        clear_pending_signal(uid)
-        if pos:
-            clear_signal_lock(uid, pos.get("symbol"))
-            clear_pullback_zone(uid, pos.get("symbol"))
-        await update.message.reply_text("✅ بسته شد.")
-    else:
+    if not pos:
         await update.message.reply_text("📭 نیست.")
+        return
+    px = get_current_price(pos.get("symbol")) or float(pos.get("entry") or 0)
+    outcome = finalize_position_outcome(uid, pos, px, "manual_close")
+    close_position(uid)
+    clear_pending_signal(uid)
+    clear_signal_lock(uid, pos.get("symbol"))
+    clear_pullback_zone(uid, pos.get("symbol"))
+    pnl_txt = f" | PnL {outcome['pnl_pct']:+.2f}%" if outcome else ""
+    await update.message.reply_text(f"✅ بسته شد{pnl_txt}\nژورنال + آمار شورا ثبت شد.")
+
+
+async def councilstats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """آمار دقت شورای تحلیل از روی رویدادهای ثبت‌شده."""
+    if not is_private(update):
+        return
+    uid = update.effective_user.id
+    if not is_subscribed(uid) and not is_admin(uid):
+        await update.message.reply_text("❌ دسترسی ندارید.")
+        return
+    events = load_json(COUNCIL_STATS_FILE).get(str(uid), [])
+    if not events:
+        await update.message.reply_text(
+            "📊 هنوز آمار شورا نیست.\n"
+            "با <code>/predict</code> رویداد ثبت می‌شود؛ بعد از SL/TP یا <code>/confirm</code> نتیجه کامل‌تر می‌شود.",
+            parse_mode="HTML",
+        )
+        return
+    signals = [e for e in events if e.get("type") == "signal"]
+    vetos = [e for e in events if e.get("type") == "veto_or_wait"]
+    outcomes = [e for e in events if e.get("type") == "outcome"]
+    confirmed = [e for e in events if e.get("type") == "confirmed"]
+    wins = [e for e in outcomes if e.get("result") == "win"]
+    losses = [e for e in outcomes if e.get("result") == "loss"]
+    wr = (len(wins) / len(outcomes) * 100) if outcomes else 0.0
+    avg_pnl = (sum(float(e.get("pnl_pct") or 0) for e in outcomes) / len(outcomes)) if outcomes else 0.0
+
+    # دقت تقریبی رأی هر عامل روی outcomeهایی که votes_summary دارند
+    agent_stats = {}
+    for e in outcomes:
+        direction = e.get("direction")
+        vs = e.get("votes_summary") or {}
+        # اگر در meta outcome نبود، از events signal هم‌نماد پیدا نمی‌کنیم — ساده
+        if not vs and e.get("consensus"):
+            continue
+        res_win = e.get("result") == "win"
+        for name, vote in vs.items():
+            st = agent_stats.setdefault(name, {"agree_win": 0, "agree_loss": 0, "n": 0})
+            if vote in ("LONG", "SHORT") and vote == direction:
+                st["n"] += 1
+                if res_win:
+                    st["agree_win"] += 1
+                else:
+                    st["agree_loss"] += 1
+
+    lines = [
+        "🏛 <b>آمار شورای تحلیل</b>",
+        f"• سیگنال قطعی ثبت‌شده: <code>{len(signals)}</code>",
+        f"• وتو/صبر: <code>{len(vetos)}</code>",
+        f"• تأیید دستی (/confirm): <code>{len(confirmed)}</code>",
+        f"• نتیجه بسته‌شده: <code>{len(outcomes)}</code> (برد {len(wins)} / باخت {len(losses)})",
+        f"• وین‌ریت نتایج: <code>{wr:.1f}%</code>",
+        f"• میانگین PnL٪: <code>{avg_pnl:+.2f}%</code>",
+    ]
+    if agent_stats:
+        lines.append("\n<b>عوامل (هم‌رأی با جهت نهایی)</b>")
+        for name, st in sorted(agent_stats.items(), key=lambda x: -x[1]["n"]):
+            if st["n"] <= 0:
+                continue
+            aw = st["agree_win"] / st["n"] * 100
+            lines.append(f"• {esc(name)}: n={st['n']} | وقتی هم‌جهت بود برد {aw:.0f}%")
+    lines.append("\n⚠️ آمار آزمایشی است — تا نمونه کافی نرسد به اتومات اعتماد نکن.")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 
 async def market_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_private(update):
@@ -4147,9 +4307,35 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         except Exception as e:
             print("council msg:", e)
 
+        # خلاصه رأی‌ها برای آمار
+        votes_summary = {
+            v["name"]: v["vote"] for v in (council.get("votes") or [])
+        } if council else {}
+        council_meta = {
+            "consensus": (council or {}).get("consensus"),
+            "gate_ok": (council or {}).get("gate_ok"),
+            "score": score,
+            "long_pct": (council or {}).get("long_pct"),
+            "short_pct": (council or {}).get("short_pct"),
+            "votes_summary": votes_summary,
+            "session": (session or {}).get("name"),
+        }
+
         if is_strong and direction and not open_pos:
-            pend = {"symbol": symbol, "direction": direction, "entry": entry, "sl": sl, "tp": tp, "candle_close_ts": candle_close_ts}
+            pend = {
+                "symbol": symbol, "direction": direction, "entry": entry, "sl": sl, "tp": tp,
+                "candle_close_ts": candle_close_ts, "meta": council_meta,
+            }
             set_pending_signal(uid, pend)
+            record_council_event(uid, {
+                "type": "signal",
+                "symbol": symbol,
+                "direction": direction,
+                "score": score,
+                "consensus": council_meta.get("consensus"),
+                "gate_ok": True,
+                "votes_summary": votes_summary,
+            })
             if candle_close_ts and not was_notified(uid, symbol, candle_close_ts):
                 mark_notified(uid, symbol, candle_close_ts)
             ztxt = ""
@@ -4165,6 +4351,20 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         elif open_pos:
             await update.message.reply_text("ℹ️ پوزیشن باز — فقط تحلیل.")
         else:
+            # وتو / صبر — برای آمار شورا
+            try:
+                record_council_event(uid, {
+                    "type": "veto_or_wait",
+                    "symbol": symbol,
+                    "direction": None,
+                    "score": score,
+                    "consensus": council_meta.get("consensus"),
+                    "gate_ok": council_meta.get("gate_ok"),
+                    "votes_summary": votes_summary,
+                    "risks": (risks or [])[:5],
+                })
+            except Exception:
+                pass
             msg = "⏸ ورود پیشنهادی نیست."
             if pre_sent:
                 msg += "\n(Pre-Alert ارسال شد)"
@@ -4741,7 +4941,8 @@ def main():
         ("onchain", onchain_command), ("predict", predict_command), ("nds", nds_command), ("market", market_command),
         ("scalp", scalp_command), ("short", scalp_command),
         ("alert", alert_cmd), ("alerts", alerts_cmd), ("removealert", removealert_cmd),
-        ("log", log_trade), ("performance", performance), ("position", position_cmd), ("close", close_cmd),
+        ("log", log_trade), ("performance", performance), ("councilstats", councilstats_cmd),
+        ("position", position_cmd), ("close", close_cmd),
         ("confirm", confirm_cmd), ("watch", watch_cmd), ("unwatch", unwatch_cmd), ("watchlist", watchlist_cmd),
         ("adduser", adduser), ("removeuser", removeuser), ("listusers", listusers),
     ]:
