@@ -2685,6 +2685,215 @@ def calculate_signal_score(
     reasons.append("مبنای سیگنال: کندل بسته‌شده (نه باز)")
     return max(0, min(100, round(score, 1))), unique_lines(reasons), unique_lines(risks), higher_bias
 
+
+def run_analysis_council(
+    geo=None, bos_choch=None, stop_hunt=None, liquidity=None,
+    regime_info=None, vol_ratio=None, rsi=None, macd_hist=None,
+    hidden_div=None, fib_ctx=None, pitchfork=None, rbr=None,
+    pa_trigger=None, session=None, btc_bias=None, onchain=None,
+    higher_bias=None, score=50.0, open_pos=False, is_alt=False,
+):
+    """
+    شورای تحلیلی آزمایشی — هر عامل رأی LONG / SHORT / صبر می‌دهد.
+    Risk Gate حق وتو دارد. ورود خودکار ندارد.
+    """
+    votes = []  # {name, vote, weight, note}
+
+    def add(name, vote, weight, note=""):
+        votes.append({"name": name, "vote": vote, "weight": weight, "note": note or ""})
+
+    # ۱) NDS Judge
+    if geo and geo.get("trade_allowed") and geo.get("bias") in ("صعودی", "نزولی"):
+        add("NDS", "LONG" if geo["bias"] == "صعودی" else "SHORT", 3.0, geo.get("reason") or "")
+    elif geo:
+        add("NDS", "صبر", 3.0, geo.get("reason") or "مجوز ناکافی")
+    else:
+        add("NDS", "صبر", 3.0, "داده نیست")
+
+    # ۲) Structure BOS/CHoCH
+    if bos_choch and bos_choch.get("ok") and bos_choch.get("direction") in ("bullish", "bearish"):
+        add(
+            "Structure",
+            "LONG" if bos_choch["direction"] == "bullish" else "SHORT",
+            2.0,
+            bos_choch.get("note") or bos_choch.get("event") or "",
+        )
+    else:
+        add("Structure", "صبر", 1.5, "ساختار مبهم")
+
+    # ۳) Liquidity Hunter
+    if stop_hunt and stop_hunt.get("ok"):
+        ht = stop_hunt.get("type")
+        if ht == "bullish_sweep":
+            add("Liquidity", "LONG", 2.0, stop_hunt.get("note") or "bullish sweep")
+        elif ht == "bearish_sweep":
+            add("Liquidity", "SHORT", 2.0, stop_hunt.get("note") or "bearish sweep")
+        else:
+            add("Liquidity", "صبر", 1.5, stop_hunt.get("note") or "")
+    elif liquidity and liquidity.get("ok"):
+        add("Liquidity", "صبر", 1.5, "نقشه نقدینگی بدون جاروب تازه")
+    else:
+        add("Liquidity", "صبر", 1.0, "—")
+
+    # ۴) Volume & Regime
+    reg = (regime_info or {}).get("regime", "—")
+    vr = vol_ratio if vol_ratio is not None else 0
+    if reg == "رونددار" and vr >= 1.1:
+        # جهت از higher_bias
+        if higher_bias == "صعودی":
+            add("Volume", "LONG", 1.5, f"{reg} vol={vr:.2f}x")
+        elif higher_bias == "نزولی":
+            add("Volume", "SHORT", 1.5, f"{reg} vol={vr:.2f}x")
+        else:
+            add("Volume", "صبر", 1.5, f"{reg}")
+    elif reg == "رنج":
+        add("Volume", "صبر", 1.5, f"رنج vol={vr:.2f}x")
+    else:
+        add("Volume", "صبر", 1.0, f"{reg} vol={vr:.2f}x")
+
+    # ۵) Momentum RSI/MACD/Hidden
+    mom_vote, mom_note = "صبر", ""
+    if hidden_div and hidden_div.get("ok"):
+        if hidden_div.get("direction") == "bullish":
+            mom_vote, mom_note = "LONG", hidden_div.get("note") or "hidden bull"
+        elif hidden_div.get("direction") == "bearish":
+            mom_vote, mom_note = "SHORT", hidden_div.get("note") or "hidden bear"
+    elif rsi is not None:
+        if rsi >= 70:
+            mom_vote, mom_note = "صبر", f"RSI اشباع {rsi:.1f}"
+        elif rsi <= 30:
+            mom_vote, mom_note = "صبر", f"RSI اشباع {rsi:.1f}"
+        elif higher_bias == "صعودی" and 40 <= rsi <= 60 and macd_hist is not None and macd_hist > 0:
+            mom_vote, mom_note = "LONG", f"RSI {rsi:.1f} + MACD+"
+        elif higher_bias == "نزولی" and 40 <= rsi <= 60 and macd_hist is not None and macd_hist < 0:
+            mom_vote, mom_note = "SHORT", f"RSI {rsi:.1f} + MACD-"
+        else:
+            mom_note = f"RSI {rsi:.1f}"
+    add("Momentum", mom_vote, 1.5, mom_note)
+
+    # ۶) Fib / Pitchfork
+    if fib_ctx and fib_ctx.get("level") in ("0.382", "0.5"):
+        if higher_bias == "صعودی":
+            add("Fib/PF", "LONG", 1.0, fib_ctx.get("note") or "")
+        elif higher_bias == "نزولی":
+            add("Fib/PF", "SHORT", 1.0, fib_ctx.get("note") or "")
+        else:
+            add("Fib/PF", "صبر", 1.0, fib_ctx.get("note") or "")
+    elif fib_ctx and fib_ctx.get("level") in ("0.618", "0.786", "1.0"):
+        add("Fib/PF", "صبر", 1.0, fib_ctx.get("note") or "اصلاح عمیق")
+    elif pitchfork and pitchfork.get("ok"):
+        add("Fib/PF", "صبر", 1.0, "Pitchfork فعال")
+    else:
+        add("Fib/PF", "صبر", 0.8, "—")
+
+    # ۷) Demand flow RBR/PA
+    if rbr and rbr.get("ok") and rbr.get("direction") in ("bullish", "bearish"):
+        add("DemandFlow", "LONG" if rbr["direction"] == "bullish" else "SHORT", 1.5, rbr.get("note") or "")
+    elif pa_trigger and pa_trigger.get("ok"):
+        add(
+            "DemandFlow",
+            "LONG" if pa_trigger.get("direction") == "bullish" else "SHORT" if pa_trigger.get("direction") == "bearish" else "صبر",
+            1.0,
+            pa_trigger.get("note") or "",
+        )
+    else:
+        add("DemandFlow", "صبر", 1.0, "—")
+
+    # ۸) Session & BTC
+    sess_q = (session or {}).get("quality", "medium")
+    if is_alt and btc_bias and btc_bias.get("bias") == "نزولی" and higher_bias == "صعودی":
+        add("SessionBTC", "صبر", 2.0, "BTC نزولی علیه آلت لانگ")
+    elif sess_q == "low":
+        add("SessionBTC", "صبر", 1.5, f"سشن ضعیف {(session or {}).get('name', '')}")
+    elif higher_bias in ("صعودی", "نزولی") and sess_q in ("high", "medium"):
+        add("SessionBTC", "LONG" if higher_bias == "صعودی" else "SHORT", 1.2, (session or {}).get("name", ""))
+    else:
+        add("SessionBTC", "صبر", 1.0, (session or {}).get("name", "—"))
+
+    # ۹) Smart money on-chain (BTC)
+    if onchain and onchain.get("ok"):
+        if onchain.get("lth_mvrv") is not None and onchain["lth_mvrv"] < 1.05:
+            add("SmartMoney", "LONG", 1.5, f"LTH MVRV {onchain['lth_mvrv']}")
+        elif onchain.get("lth_mvrv") is not None and onchain["lth_mvrv"] > 2.5:
+            add("SmartMoney", "صبر", 1.5, f"LTH داغ {onchain['lth_mvrv']}")
+        else:
+            add("SmartMoney", "صبر", 1.0, "آن‌چین خنثی")
+    else:
+        add("SmartMoney", "صبر", 0.5, "فقط BTC" if is_alt else "—")
+
+    # جمع‌بندی وزن‌دار
+    long_w = sum(v["weight"] for v in votes if v["vote"] == "LONG")
+    short_w = sum(v["weight"] for v in votes if v["vote"] == "SHORT")
+    wait_w = sum(v["weight"] for v in votes if v["vote"] == "صبر")
+    total_w = long_w + short_w + wait_w or 1.0
+
+    if long_w > short_w and long_w >= wait_w * 0.85:
+        consensus = "LONG"
+    elif short_w > long_w and short_w >= wait_w * 0.85:
+        consensus = "SHORT"
+    else:
+        consensus = "صبر"
+
+    # ۱۰) Risk Gate — وتو مطلق
+    gate_ok = True
+    gate_reasons = []
+    if open_pos:
+        gate_ok = False
+        gate_reasons.append("پوزیشن باز — سیگنال جدید قفل")
+    if score < 68:
+        gate_ok = False
+        gate_reasons.append(f"امتیاز {score} < 68")
+    if not geo or not geo.get("trade_allowed"):
+        gate_ok = False
+        gate_reasons.append("NDS مجوز نداده")
+    if sess_q == "low" and score < 78:
+        gate_ok = False
+        gate_reasons.append("سشن ضعیف + امتیاز ناکافی")
+    if consensus == "صبر":
+        gate_ok = False
+        gate_reasons.append("اجماع شورا: صبر")
+    if consensus == "LONG" and higher_bias == "نزولی":
+        gate_ok = False
+        gate_reasons.append("اجماع LONG خلاف بایاس بالاتر")
+    if consensus == "SHORT" and higher_bias == "صعودی":
+        gate_ok = False
+        gate_reasons.append("اجماع SHORT خلاف بایاس بالاتر")
+
+    return {
+        "votes": votes,
+        "long_w": round(long_w, 2),
+        "short_w": round(short_w, 2),
+        "wait_w": round(wait_w, 2),
+        "consensus": consensus,
+        "gate_ok": gate_ok,
+        "gate_reasons": gate_reasons,
+        "long_pct": round(100 * long_w / total_w, 1),
+        "short_pct": round(100 * short_w / total_w, 1),
+    }
+
+
+def format_council_html(council):
+    if not council:
+        return ""
+    lines = [
+        "🏛 <b>شورای تحلیل (آزمایشی)</b>",
+        f"اجماع وزن‌دار: <b>{esc(council.get('consensus'))}</b> | "
+        f"L {council.get('long_pct')}% · S {council.get('short_pct')}% · "
+        f"W {round(100 - council.get('long_pct', 0) - council.get('short_pct', 0), 1)}%",
+        f"Risk Gate: {'✅ باز' if council.get('gate_ok') else '🚫 وتو'}",
+    ]
+    if council.get("gate_reasons"):
+        for r in council["gate_reasons"][:4]:
+            lines.append(f"• ⛔ {esc(r)}")
+    lines.append("")
+    for v in council.get("votes") or []:
+        icon = "🟢" if v["vote"] == "LONG" else "🔴" if v["vote"] == "SHORT" else "⚪"
+        note = f" — {esc(v['note'][:60])}" if v.get("note") else ""
+        lines.append(f"{icon} <b>{esc(v['name'])}</b> ({v['weight']}): {esc(v['vote'])}{note}")
+    lines.append("\n⛔ ورود خودکار نیست — فقط رأی آزمایشی")
+    return "\n".join(lines)
+
+
 def calculate_dollar_sl_tp(
     entry, direction, atr, margin=5.0, leverage=8, risk_dollar=0.5,
     structure_low=None, structure_high=None, sl_hint=None, tp_hint=None, min_rr=MIN_RR,
@@ -2973,6 +3182,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "سیگنال سوئینگ: بعد از بسته شدن کندل ۴H.\n"
         "⚡ اسکالپ: <code>/scalp</code> روی ۵m / ۱۵m / ۳۰m با فیلتر HTF.\n"
         "🔔 Pre-Alert + پولبک + نمودار Entry + مونت‌کارلو.\n"
+        "🏛 شورای تحلیل آزمایشی (۹ عامل + Risk Gate) داخل <code>/predict</code>.\n"
         f"جفت‌های پیش‌فرض: <code>{'</code> · <code>'.join(DEFAULT_SYMBOLS)}</code>\n"
         "🔔 هشدارها حتی با بسته بودن اپ تلگرام ارسال می‌شوند (نوتیف سیستم).\n"
         "ثبت فقط با <code>/confirm</code>.\n\n"
@@ -3485,6 +3695,10 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         pa_trigger = detect_pa_trigger(df_4h, lookback=8)
         rbr = detect_rbr_dbr_volume(df_4h, lookback=50)
         ma_note = ma200_bias(df_4h, float(df_4h["close"].iloc[-1]))
+        # فیبو/چنگال زودتر برای شورا
+        _fibs_early = calc_fib(df_4h)
+        fib_ctx = fib_retracement_context(float(df_4h["close"].iloc[-2] if len(df_4h) > 2 else df_4h["close"].iloc[-1]), _fibs_early)
+        pitchfork = detect_pitchfork(df_4h, lookback=60)
 
         rets = np.diff(np.log(df_4h["close"].values[-80:]))
         mu, sigma = float(np.mean(rets)), float(np.std(rets))
@@ -3650,6 +3864,15 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 clear_signal_lock(uid, symbol)
                 clear_pullback_zone(uid, symbol)
 
+        # شورای تحلیل (قبل از صدور سیگنال قطعی)
+        council = run_analysis_council(
+            geo=geo, bos_choch=bos_choch, stop_hunt=stop_hunt, liquidity=liquidity,
+            regime_info=regime_info, vol_ratio=vol_ratio, rsi=rsi, macd_hist=macd_hist,
+            hidden_div=hidden_div, fib_ctx=fib_ctx, pitchfork=pitchfork, rbr=rbr,
+            pa_trigger=pa_trigger, session=session, btc_bias=btc_bias, onchain=onchain,
+            higher_bias=higher, score=score, open_pos=bool(open_pos), is_alt=is_alt,
+        )
+
         if not locked:
             allow = geo.get("trade_allowed") and higher in ("صعودی", "نزولی") and score >= min_score_now
             if session["quality"] == "low" and score < min_score_now + 2:
@@ -3672,6 +3895,20 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                     risks.append(geo.get("reason") or "NDS")
                 elif score < min_score_now:
                     risks.append(f"امتیاز {score} < {min_score_now}")
+
+            # Risk Gate شورا — وتو سیگنال قطعی (قفل قبلی دست نخورده)
+            if is_strong and direction:
+                if not council.get("gate_ok"):
+                    is_strong = False
+                    signal = f"⚪️ صبر (وتوی شورا)"
+                    for gr in (council.get("gate_reasons") or [])[:3]:
+                        risks.append(f"شورا: {gr}")
+                    direction = None
+                elif council.get("consensus") in ("LONG", "SHORT") and council["consensus"] != direction:
+                    is_strong = False
+                    signal = "⚪️ صبر (عدم‌اجماع شورا)"
+                    risks.append(f"شورا={council['consensus']} ≠ سیگنال اولیه")
+                    direction = None
 
             if direction:
                 # دقت ورود بر اساس اندازه قیمت
@@ -3747,9 +3984,8 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         risk_usd = abs(entry - sl) / entry * margin * lev if entry and sl else 0
         reward_usd = abs(tp - entry) / entry * margin * lev if entry and tp else 0
         rr = reward_usd / risk_usd if risk_usd > 0 else 0
-        fibs = calc_fib(df_4h)
+        fibs = _fibs_early
         fib_ctx = fib_retracement_context(signal_price, fibs)
-        pitchfork = detect_pitchfork(df_4h, lookback=60)
         if fib_ctx:
             if fib_ctx.get("level") in ("0.382", "0.5") and higher == "صعودی":
                 reasons.append(fib_ctx["note"])
@@ -3905,6 +4141,11 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         reason_text = "📌 <b>دلیل</b>\n" + "\n".join([f"• {esc(r)}" for r in reasons[:12]])
         reason_text += "\n\n⚠️ <b>ریسک</b>\n" + ("\n".join([f"• {esc(r)}" for r in risks[:10]]) if risks else "• —")
         await update.message.reply_text(reason_text, parse_mode="HTML")
+
+        try:
+            await update.message.reply_text(format_council_html(council), parse_mode="HTML")
+        except Exception as e:
+            print("council msg:", e)
 
         if is_strong and direction and not open_pos:
             pend = {"symbol": symbol, "direction": direction, "entry": entry, "sl": sl, "tp": tp, "candle_close_ts": candle_close_ts}
