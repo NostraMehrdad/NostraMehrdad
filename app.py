@@ -1876,7 +1876,9 @@ def detect_wick_rejection(df, lookback=12, min_wicks=2):
 
 def detect_demand_supply_zones(df, lookback=40):
     """
-    Demand1 / Demand2 ساده: پایه قبل از حرکت قوی + گپ (FVG) بعد از ایمپالس.
+    Demand/Supply + قدرت ناحیه:
+    Strong = پر شدن سفارش بلافاصله بعد از تشکیل (۰–۱ سوئینگ)
+    Weak = پر شدن بعد از چند سوئینگ (۱–۲+) → اعتبار کمتر
     """
     zones = []
     if df is None or len(df) < lookback:
@@ -1885,32 +1887,155 @@ def detect_demand_supply_zones(df, lookback=40):
     atr = float(calc_atr(df).iloc[-1] or 0)
     if atr <= 0:
         return zones
-    for i in range(2, len(sub) - 2):
+    n = len(sub)
+    for i in range(2, n - 2):
         o, h, l, c = [float(sub[x].iloc[i]) for x in ("open", "high", "low", "close")]
         body = abs(c - o)
         rng = h - l
         if rng <= 0 or body < atr * 0.7:
             continue
-        # Demand: کندل صعودی قوی و بعد از آن قیمت بالاتر مانده
+        # Demand
         if c > o and body / rng >= 0.55:
             if float(sub["low"].iloc[i + 1: i + 3].min()) >= l * 0.998:
-                zones.append({"type": "demand", "low": l, "high": max(o, c), "index": i})
-        # Supply: کندل نزولی قوی
+                # شمارش لمس‌های بعدی ناحیه (قدرت)
+                touches = 0
+                for j in range(i + 1, n):
+                    lj, hj = float(sub["low"].iloc[j]), float(sub["high"].iloc[j])
+                    if lj <= max(o, c) and hj >= l:
+                        touches += 1
+                strength = "strong" if touches <= 1 else "weak"
+                zones.append({
+                    "type": "demand", "low": l, "high": max(o, c), "index": i,
+                    "strength": strength, "touches": touches,
+                    "note": f"Demand {'قوی' if strength == 'strong' else 'ضعیف'} (لمس {touches})",
+                })
+        # Supply
         if c < o and body / rng >= 0.55:
             if float(sub["high"].iloc[i + 1: i + 3].max()) <= h * 1.002:
-                zones.append({"type": "supply", "low": min(o, c), "high": h, "index": i})
-    # FVG ساده (گپ سه کندلی)
-    for i in range(1, len(sub) - 1):
+                touches = 0
+                for j in range(i + 1, n):
+                    lj, hj = float(sub["low"].iloc[j]), float(sub["high"].iloc[j])
+                    if hj >= min(o, c) and lj <= h:
+                        touches += 1
+                strength = "strong" if touches <= 1 else "weak"
+                zones.append({
+                    "type": "supply", "low": min(o, c), "high": h, "index": i,
+                    "strength": strength, "touches": touches,
+                    "note": f"Supply {'قوی' if strength == 'strong' else 'ضعیف'} (لمس {touches})",
+                })
+    for i in range(1, n - 1):
         h0 = float(sub["high"].iloc[i - 1])
         l0 = float(sub["low"].iloc[i - 1])
         h2 = float(sub["high"].iloc[i + 1])
         l2 = float(sub["low"].iloc[i + 1])
-        # Bullish FVG: low[i+1] > high[i-1]
         if l2 > h0 and (l2 - h0) >= atr * 0.15:
-            zones.append({"type": "fvg_bull", "low": h0, "high": l2, "index": i})
+            zones.append({"type": "fvg_bull", "low": h0, "high": l2, "index": i, "strength": "mid"})
         if h2 < l0 and (l0 - h2) >= atr * 0.15:
-            zones.append({"type": "fvg_bear", "low": h2, "high": l0, "index": i})
-    return zones[-5:]
+            zones.append({"type": "fvg_bear", "low": h2, "high": l0, "index": i, "strength": "mid"})
+    return zones[-6:]
+
+
+def detect_fake_breakout(df, lookback=30):
+    """
+    شکست جعلی: نفوذ کوتاه بالای مقاومت/زیر حمایت + برگشت و بسته شدن داخل رنج.
+    هم‌راستا با Stop Hunt / نقدینگی.
+    """
+    out = {"ok": False, "type": None, "level": None, "note": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    # رنج میانی
+    mid = sub.iloc[:-3]
+    res = float(mid["high"].max())
+    sup = float(mid["low"].min())
+    last = sub.iloc[-1]
+    prev = sub.iloc[-2]
+    # Fake breakout بالا → برگشت نزولی
+    if float(prev["high"]) > res + atr * 0.05 and float(last["close"]) < res:
+        out.update({
+            "ok": True, "type": "fake_up", "level": res,
+            "note": f"Fake Breakout بالای {pfmt(res)} → برگشت داخل رنج (احتمال شورت)",
+        })
+        return out
+    # Fake breakout پایین → برگشت صعودی
+    if float(prev["low"]) < sup - atr * 0.05 and float(last["close"]) > sup:
+        out.update({
+            "ok": True, "type": "fake_down", "level": sup,
+            "note": f"Fake Breakout زیر {pfmt(sup)} → برگشت داخل رنج (احتمال لانگ)",
+        })
+    return out
+
+
+def ema_trend_alignment(df):
+    """روند با EMA20/50 — روند دوست توست (فقط هم‌راستایی، نه سیگنال تنها)."""
+    out = {"ok": False, "bias": None, "note": None}
+    if df is None or len(df) < 55:
+        return out
+    last = df.iloc[-1]
+    if "ema20" not in df.columns or "ema50" not in df.columns:
+        return out
+    e20, e50 = float(last["ema20"]), float(last["ema50"])
+    px = float(last["close"])
+    if e20 > e50 and px > e20:
+        out.update({"ok": True, "bias": "صعودی", "note": f"EMA20>EMA50 و قیمت بالای ۲۰ (روند صعودی)"})
+    elif e20 < e50 and px < e20:
+        out.update({"ok": True, "bias": "نزولی", "note": f"EMA20<EMA50 و قیمت زیر ۲۰ (روند نزولی)"})
+    else:
+        out.update({"ok": True, "bias": "خنثی", "note": "قیمت بین/خلاف EMAها — احتیاط"})
+    return out
+
+
+def calc_parabolic_sar(df, af_start=0.02, af_step=0.02, af_max=0.2):
+    """Parabolic SAR ساده روی کل df؛ آخرین وضعیت خرید/فروش."""
+    out = {"ok": False, "sar": None, "side": None, "note": None}
+    if df is None or len(df) < 10:
+        return out
+    highs = df["high"].astype(float).values
+    lows = df["low"].astype(float).values
+    closes = df["close"].astype(float).values
+    n = len(df)
+    sar = np.zeros(n)
+    trend = 1  # 1 long, -1 short
+    af = af_start
+    ep = highs[0]
+    sar[0] = lows[0]
+    for i in range(1, n):
+        prev = sar[i - 1]
+        if trend == 1:
+            sar[i] = prev + af * (ep - prev)
+            sar[i] = min(sar[i], lows[i - 1], lows[i - 2] if i >= 2 else lows[i - 1])
+            if lows[i] < sar[i]:
+                trend = -1
+                sar[i] = ep
+                ep = lows[i]
+                af = af_start
+            else:
+                if highs[i] > ep:
+                    ep = highs[i]
+                    af = min(af + af_step, af_max)
+        else:
+            sar[i] = prev + af * (ep - prev)
+            sar[i] = max(sar[i], highs[i - 1], highs[i - 2] if i >= 2 else highs[i - 1])
+            if highs[i] > sar[i]:
+                trend = 1
+                sar[i] = ep
+                ep = highs[i]
+                af = af_start
+            else:
+                if lows[i] < ep:
+                    ep = lows[i]
+                    af = min(af + af_step, af_max)
+    side = "bullish" if closes[-1] > sar[-1] else "bearish"
+    out.update({
+        "ok": True,
+        "sar": float(sar[-1]),
+        "side": side,
+        "note": f"PSAR {pfmt(sar[-1])} | قیمت {'بالای' if side == 'bullish' else 'زیر'} SAR → {'حمایت روند' if side == 'bullish' else 'فشار فروش'}",
+    })
+    return out
 
 
 def detect_rbr_dbr_volume(df, lookback=50):
@@ -3416,20 +3541,29 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sess = get_market_session()
     await update.message.reply_text(
         "🤖 <b>𓄂 ηοsτrαμεhrδαδ𓆃 | Kronos Stable</b>\n\n"
-        f"🕒 سشن: <b>{esc(sess['name'])}</b> (UTC {sess['utc_hour']:02d})\n\n"
-        "⛔ ورود خودکار هرگز انجام نمی‌شود.\n"
-        "سیگنال سوئینگ: بعد از بسته شدن کندل ۴H.\n"
-        "⚡ اسکالپ: <code>/scalp</code> روی ۵m / ۱۵m / ۳۰m با فیلتر HTF.\n"
-        "🔔 Pre-Alert + پولبک + نمودار Entry + مونت‌کارلو.\n"
-        "🏛 شورای تحلیل آزمایشی داخل <code>/predict</code> | آمار: <code>/councilstats</code>\n"
-        "ژورنال خودکار با SL/TP | ثبت دستی: <code>/confirm</code>\n"
-        f"جفت‌های پیش‌فرض: <code>{'</code> · <code>'.join(DEFAULT_SYMBOLS)}</code>\n"
-        "🔔 هشدارها حتی با بسته بودن اپ تلگرام ارسال می‌شوند (نوتیف سیستم).\n"
-        "ثبت فقط با <code>/confirm</code>.\n\n"
-        "<code>/predict</code> <code>/scalp</code> <code>/nds</code> <code>/onchain</code> <code>/market</code>\n"
-        "<code>/confirm</code> <code>/position</code> <code>/close</code>\n"
-        "<code>/alert</code> <code>/watch</code> <code>/log</code> <code>/performance</code>\n"
-        "<code>/buy</code> <code>/status</code> <code>/tools</code>",
+        f"🕒 سشن: <b>{esc(sess['name'])}</b> (UTC {sess['utc_hour']:02d})\n"
+        f"جفت‌های پیش‌فرض: <code>{'</code> · <code>'.join(DEFAULT_SYMBOLS)}</code>\n\n"
+        "⛔ <b>ورود خودکار هرگز انجام نمی‌شود.</b>\n"
+        "• سوئینگ: کندل بسته‌شده ۴H → <code>/predict</code>\n"
+        "• اسکالپ: ۵m/۱۵m/۳۰m + HTF → <code>/scalp</code>\n"
+        "• شورا + Risk Gate داخل همان تحلیل‌ها\n"
+        "• ژورنال خودکار با SL/TP | دستی: <code>/confirm</code>\n\n"
+        "📋 <b>دستورات اصلی</b>\n"
+        "<code>/predict</code> — تحلیل کامل + شورا + نمودار\n"
+        "<code>/scalp</code> — اسکالپ کوتاه‌مدت\n"
+        "<code>/nds</code> — ساختار NDS\n"
+        "<code>/councilstats</code> — آمار دقت شورا\n"
+        "<code>/confirm</code> — ثبت ژورنال پوزیشن\n"
+        "<code>/position</code> — وضعیت پوزیشن باز\n"
+        "<code>/close</code> — بستن ثبت + ژورنال\n"
+        "<code>/performance</code> — عملکرد ژورنال\n"
+        "<code>/log</code> — ثبت دستی معامله\n"
+        "<code>/onchain</code> — آن‌چین BTC\n"
+        "<code>/market</code> — نمای بازار واچ‌لیست\n"
+        "<code>/watch</code> <code>/unwatch</code> <code>/watchlist</code>\n"
+        "<code>/alert</code> — هشدار قیمت\n"
+        "<code>/status</code> <code>/buy</code> <code>/tools</code>\n\n"
+        "🔔 نوتیف حتی با بسته بودن اپ ارسال می‌شود.",
         parse_mode="HTML",
     )
 
@@ -4031,6 +4165,9 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         pa_trigger = detect_pa_trigger(df_4h, lookback=8)
         rbr = detect_rbr_dbr_volume(df_4h, lookback=50)
         ma_note = ma200_bias(df_4h, float(df_4h["close"].iloc[-1]))
+        fake_bo = detect_fake_breakout(df_4h, lookback=30)
+        ema_align = ema_trend_alignment(df_4h)
+        psar = calc_parabolic_sar(df_4h)
         # فیبو/چنگال زودتر برای شورا
         _fibs_early = calc_fib(df_4h)
         fib_ctx = fib_retracement_context(float(df_4h["close"].iloc[-2] if len(df_4h) > 2 else df_4h["close"].iloc[-1]), _fibs_early)
@@ -4172,6 +4309,42 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 reasons.append(rbr.get("note") or rbr.get("pattern"))
         if ma_note:
             reasons.append(f"MA: {ma_note}")
+        # Fake Breakout
+        if fake_bo and fake_bo.get("ok"):
+            if fake_bo.get("type") == "fake_down" and higher == "صعودی":
+                score = min(100, score + 5)
+                reasons.append(fake_bo.get("note"))
+            elif fake_bo.get("type") == "fake_up" and higher == "نزولی":
+                score = min(100, score + 5)
+                reasons.append(fake_bo.get("note"))
+            else:
+                reasons.append(fake_bo.get("note") or "Fake BO")
+        # EMA trend alignment
+        if ema_align and ema_align.get("ok"):
+            if ema_align.get("bias") == higher:
+                score = min(100, score + 3)
+                reasons.append(ema_align.get("note"))
+            elif ema_align.get("bias") in ("صعودی", "نزولی") and higher in ("صعودی", "نزولی") and ema_align.get("bias") != higher:
+                score = max(0, score - 2)
+                risks.append(f"EMA خلاف بایاس: {ema_align.get('note')}")
+            else:
+                reasons.append(ema_align.get("note") or "EMA")
+        # Parabolic SAR
+        if psar and psar.get("ok"):
+            if psar.get("side") == "bullish" and higher == "صعودی":
+                score = min(100, score + 2)
+                reasons.append(psar.get("note"))
+            elif psar.get("side") == "bearish" and higher == "نزولی":
+                score = min(100, score + 2)
+                reasons.append(psar.get("note"))
+            elif psar.get("side") == "bullish" and higher == "نزولی":
+                risks.append(psar.get("note") or "PSAR خلاف")
+            elif psar.get("side") == "bearish" and higher == "صعودی":
+                risks.append(psar.get("note") or "PSAR خلاف")
+        # Demand/Supply قدرت
+        for z in (demand_zones or [])[-3:]:
+            if z.get("note"):
+                reasons.append(z["note"])
 
         onchain = None
         if symbol in ("BTCUSDT", "BTCUSD", "BTC"):
@@ -4526,7 +4699,13 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 f"🔔 نوتیف سیگنال (۴H بسته)\n{esc(direction)} | <code>{esc(symbol)}</code>\n"
                 f"ورود {pfmt(entry)} | SL {pfmt(sl)} | TP {pfmt(tp)} | R:R 1:{rr:.1f}"
                 f"{ztxt}\n"
-                f"⛔ سفارش صرافی خودکار نیست.\n<code>/confirm</code> فقط ثبت ژورنال\n\n{DISCLAIMER}",
+                f"⛔ سفارش صرافی خودکار نیست.\n<code>/confirm</code> فقط ثبت ژورنال\n\n"
+                f"✅ <b>چک‌لیست قبل ورود</b>\n"
+                f"• دلیل واضح؟ (شورا + NDS)\n"
+                f"• SL و TP مشخص؟\n"
+                f"• ریسک ≤ حد مجاز؟\n"
+                f"• پوزیشن دیگر باز نیست؟\n"
+                f"• سشن مناسب است؟\n\n{DISCLAIMER}",
                 parse_mode="HTML",
             )
         elif open_pos:
