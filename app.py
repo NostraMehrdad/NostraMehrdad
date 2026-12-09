@@ -687,6 +687,153 @@ def get_funding_info(symbol):
                 print(f"Funding {name}:", e)
     return result
 
+
+# -------------------- HyperDash (Hyperliquid — اختیاری) --------------------
+# منبع: https://docs.hyperdash.com/skills/data
+# فقط با HYPERDASH_API_KEY در env فعال می‌شود. بدون کلید ربات مثل قبل کار می‌کند.
+# داده Hyperliquid به‌عنوان سیگنال متقاطع است؛ اجرا روی XT.com جداست.
+
+HYPERDASH_BASE = "https://data.hyperdash.com"
+_HYPERDASH_CACHE = {}
+_HYPERDASH_CACHE_TTL = 180  # ثانیه
+
+
+def _hyperdash_key():
+    return (os.environ.get("HYPERDASH_API_KEY") or "").strip()
+
+
+def symbol_to_hd_coin(symbol: str) -> str:
+    s = (symbol or "").upper().replace("USDT", "").replace("USD", "").replace("/", "")
+    return s or "BTC"
+
+
+def hyperdash_get(path: str, params=None, timeout=10):
+    key = _hyperdash_key()
+    if not key:
+        return None, "no_key"
+    url = f"{HYPERDASH_BASE}{path}"
+    try:
+        r = requests.get(
+            url,
+            params=params or {},
+            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+            timeout=timeout,
+        )
+        if r.status_code == 401:
+            return None, "invalid_key"
+        if r.status_code == 429:
+            return None, "rate_limited"
+        if r.status_code != 200:
+            return None, f"http_{r.status_code}"
+        return r.json(), None
+    except Exception as e:
+        return None, str(e)[:80]
+
+
+def get_hyperdash_market_context(symbol: str):
+    """
+    فاندینگ + OI + زمینه بازار از Hyperliquid (Hyperdash).
+    خروجی برای شورا و بلوک تحلیل — بدون کلید: ok=False.
+    """
+    out = {
+        "ok": False, "coin": None, "funding": None, "mark": None, "mid": None,
+        "open_interest": None, "volume_24h": None, "premium": None,
+        "note": None, "source": "Hyperdash/Hyperliquid",
+    }
+    key = _hyperdash_key()
+    if not key:
+        out["note"] = "اختیاری: HYPERDASH_API_KEY تنظیم نشده"
+        return out
+    coin = symbol_to_hd_coin(symbol)
+    out["coin"] = coin
+    cache_k = f"mkt:{coin}"
+    now = time.time()
+    if cache_k in _HYPERDASH_CACHE and now - _HYPERDASH_CACHE[cache_k][0] < _HYPERDASH_CACHE_TTL:
+        return _HYPERDASH_CACHE[cache_k][1]
+
+    data, err = hyperdash_get("/v1/markets", params={"limit": 500})
+    if err or not data:
+        out["note"] = f"Hyperdash: {err or 'empty'}"
+        _HYPERDASH_CACHE[cache_k] = (now, out)
+        return out
+
+    # پاسخ ممکن است list یا {data:[...]} باشد
+    rows = data if isinstance(data, list) else (data.get("data") or data.get("markets") or [])
+    row = None
+    for m in rows:
+        if not isinstance(m, dict):
+            continue
+        c = str(m.get("coin") or m.get("name") or m.get("symbol") or "").upper()
+        if c == coin or c == f"{coin}-PERP" or c.startswith(coin):
+            row = m
+            break
+    if not row:
+        # تلاش تکی funding-rates
+        fr, err2 = hyperdash_get(f"/v1/markets/{coin}/funding-rates", params={"limit": 3})
+        if fr and not err2:
+            items = fr if isinstance(fr, list) else (fr.get("data") or [])
+            if items:
+                last = items[-1] if isinstance(items[-1], dict) else {}
+                rate = last.get("funding_rate") or last.get("rate") or last.get("funding")
+                if rate is not None:
+                    out["funding"] = float(rate) * (100 if abs(float(rate)) < 1 else 1)
+                    out["ok"] = True
+                    out["note"] = f"HL {coin} funding {out['funding']:.4f}%"
+        else:
+            out["note"] = f"بازار {coin} در Hyperdash پیدا نشد"
+        _HYPERDASH_CACHE[cache_k] = (now, out)
+        return out
+
+    def _f(*keys):
+        for k in keys:
+            if row.get(k) is not None:
+                try:
+                    return float(row[k])
+                except Exception:
+                    pass
+        return None
+
+    funding = _f("funding", "funding_rate", "last_funding_rate")
+    if funding is not None and abs(funding) < 1:
+        funding = funding * 100  # به درصد
+    out["funding"] = funding
+    out["mark"] = _f("mark", "mark_px", "mark_price")
+    out["mid"] = _f("mid", "mid_px", "mid_price")
+    out["open_interest"] = _f("open_interest", "openInterest", "oi")
+    out["volume_24h"] = _f("volume_24h", "day_ntl_vlm", "volume24h")
+    out["premium"] = _f("premium", "premium_rate")
+    out["ok"] = any(v is not None for v in (out["funding"], out["open_interest"], out["mark"]))
+    parts = []
+    if out["funding"] is not None:
+        parts.append(f"فاندینگ HL {out['funding']:.4f}%")
+    if out["open_interest"] is not None:
+        parts.append(f"OI {out['open_interest']:,.0f}")
+    out["note"] = " | ".join(parts) if parts else f"HL {coin} دریافت شد"
+    _HYPERDASH_CACHE[cache_k] = (now, out)
+    return out
+
+
+def format_hyperdash_html(hd):
+    if not hd:
+        return ""
+    if not hd.get("ok"):
+        return f"📡 <b>Hyperdash (Hyperliquid)</b>\n• {esc(hd.get('note') or 'غیرفعال')}"
+    lines = [f"📡 <b>Hyperdash | {esc(hd.get('coin') or '')}</b> (متقاطع — اجرا روی XT)"]
+    if hd.get("funding") is not None:
+        lines.append(f"• فاندینگ HL: <code>{hd['funding']:.4f}%</code>")
+    if hd.get("open_interest") is not None:
+        lines.append(f"• Open Interest: <code>{hd['open_interest']:,.0f}</code>")
+    if hd.get("mark") is not None:
+        lines.append(f"• Mark: <code>{pfmt(hd['mark'])}</code>")
+    if hd.get("mid") is not None:
+        lines.append(f"• Mid: <code>{pfmt(hd['mid'])}</code>")
+    if hd.get("volume_24h") is not None:
+        lines.append(f"• Vol24h: <code>{hd['volume_24h']:,.0f}</code>")
+    if hd.get("note"):
+        lines.append(f"• {esc(hd['note'])}")
+    return "\n".join(lines)
+
+
 # -------------------- آن‌چین BTC --------------------
 
 def _load_onchain_cache():
@@ -2762,6 +2909,7 @@ def run_analysis_council(
     hidden_div=None, fib_ctx=None, pitchfork=None, rbr=None,
     pa_trigger=None, session=None, btc_bias=None, onchain=None,
     higher_bias=None, score=50.0, open_pos=False, is_alt=False,
+    hyperdash=None,
 ):
     """
     شورای تحلیلی آزمایشی — هر عامل رأی LONG / SHORT / صبر می‌دهد.
@@ -2890,6 +3038,27 @@ def run_analysis_council(
             add("SmartMoney", "صبر", 1.0, "آن‌چین خنثی")
     else:
         add("SmartMoney", "صبر", 0.5, "فقط BTC" if is_alt else "—")
+
+    # ۱۰) HyperDash / Hyperliquid (متقاطع — اختیاری)
+    if hyperdash and hyperdash.get("ok"):
+        fr = hyperdash.get("funding")
+        note = hyperdash.get("note") or ""
+        if fr is not None and abs(fr) > 0.05:
+            # فاندینگ خیلی مثبت → فشار شورت‌پردازی / احتیاط لانگ
+            if fr > 0.08 and higher_bias == "صعودی":
+                add("HyperDash", "صبر", 1.5, f"فاندینگ HL بالا {fr:.4f}%")
+            elif fr < -0.05 and higher_bias == "نزولی":
+                add("HyperDash", "صبر", 1.5, f"فاندینگ HL منفی قوی {fr:.4f}%")
+            elif fr < -0.03 and higher_bias == "صعودی":
+                add("HyperDash", "LONG", 1.2, f"فاندینگ HL حمایتی {fr:.4f}%")
+            elif fr > 0.05 and higher_bias == "نزولی":
+                add("HyperDash", "SHORT", 1.2, f"فاندینگ HL هم‌جهت شورت {fr:.4f}%")
+            else:
+                add("HyperDash", "صبر", 1.0, note)
+        else:
+            add("HyperDash", "صبر", 0.8, note or "HL خنثی")
+    else:
+        add("HyperDash", "صبر", 0.3, (hyperdash or {}).get("note") or "کلید اختیاری")
 
     # جمع‌بندی وزن‌دار
     long_w = sum(v["weight"] for v in votes if v["vote"] == "LONG")
@@ -3828,6 +3997,13 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         macd_hist = float(df_4h["macd_hist"].iloc[-1]) if "macd_hist" in df_4h.columns else None
         funding_info = get_funding_info(symbol)
         funding = funding_info["rate"]
+        hd_ctx = get_hyperdash_market_context(symbol)
+        # اگر فاندینگ بایننس نبود، از HL پر کن
+        if funding is None and hd_ctx.get("ok") and hd_ctx.get("funding") is not None:
+            funding = hd_ctx["funding"]
+            funding_info["rate"] = funding
+            funding_info["source"] = "Hyperdash/HL"
+
 
         geo = analyze_nds_official(df_4h, df_ltf=df_15m_c, price=signal_price)
         multi_nds = analyze_nds_multi(symbol, current_price=signal_price)
@@ -4031,6 +4207,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             hidden_div=hidden_div, fib_ctx=fib_ctx, pitchfork=pitchfork, rbr=rbr,
             pa_trigger=pa_trigger, session=session, btc_bias=btc_bias, onchain=onchain,
             higher_bias=higher, score=score, open_pos=bool(open_pos), is_alt=is_alt,
+            hyperdash=hd_ctx,
         )
 
         if not locked:
@@ -4263,6 +4440,10 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 detail2 += f" ({esc(funding_info['source'])})"
             detail2 += "\n"
         detail2 += f"📡 {format_price_sources(multi)}"
+        try:
+            detail2 += "\n\n" + format_hyperdash_html(hd_ctx)
+        except Exception:
+            pass
         if onchain and onchain.get("ok"):
             detail2 += "\n\n" + format_onchain_html(onchain)
         if obs:
