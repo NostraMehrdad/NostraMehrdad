@@ -1040,6 +1040,55 @@ def monitor_positions(bot: Bot):
                             important=False,
                         )
                         user_alerts["pullback_warned"] = True
+                    # Trailing SL پیشنهادی (دستی — سفارش خودکار نیست)
+                    # منطق Stage Analysis: بعد از حرکت معنی‌دار، SL را به سمت سر به سر / زیر آخرین سوئینگ بیاور
+                    if direction == "LONG":
+                        pnl_pct = (price - entry) / entry * 100 if entry else 0
+                    else:
+                        pnl_pct = (entry - price) / entry * 100 if entry else 0
+                    trail_key = None
+                    trail_msg = None
+                    if pnl_pct >= 1.5 and not user_alerts.get("trail_be"):
+                        # به نقطه سر به سر
+                        be = entry
+                        if direction == "LONG" and sl < be:
+                            trail_key, trail_msg = "trail_be", (
+                                f"📌 <b>پیشنهاد Trailing SL</b>\n"
+                                f"<code>{esc(symbol)}</code> سود ≈ {pnl_pct:.2f}%\n"
+                                f"SL فعلی <code>{pfmt(sl)}</code> → پیشنهاد سر به سر <code>{pfmt(be)}</code>\n"
+                                f"⚠️ فقط دستی روی صرافی اعمال کنید — ربات سفارش نمی‌زند."
+                            )
+                        elif direction == "SHORT" and sl > be:
+                            trail_key, trail_msg = "trail_be", (
+                                f"📌 <b>پیشنهاد Trailing SL</b>\n"
+                                f"<code>{esc(symbol)}</code> سود ≈ {pnl_pct:.2f}%\n"
+                                f"SL فعلی <code>{pfmt(sl)}</code> → پیشنهاد سر به سر <code>{pfmt(be)}</code>\n"
+                                f"⚠️ فقط دستی روی صرافی اعمال کنید — ربات سفارش نمی‌زند."
+                            )
+                    elif pnl_pct >= 3.0 and not user_alerts.get("trail_lock"):
+                        # قفل بخشی از سود (~۵۰٪ فاصله تا قیمت)
+                        if direction == "LONG":
+                            sug = entry + (price - entry) * 0.45
+                            if sug > sl:
+                                trail_key, trail_msg = "trail_lock", (
+                                    f"📌 <b>Trailing تهاجمی‌تر</b>\n"
+                                    f"<code>{esc(symbol)}</code> سود ≈ {pnl_pct:.2f}%\n"
+                                    f"پیشنهاد SL قفل سود: <code>{pfmt(sug)}</code>\n"
+                                    f"(زیر سوئینگ اخیر نگه دارید؛ پایه ۴–۵ مستعد شکست است)\n"
+                                    f"⚠️ فقط دستی — بدون سفارش خودکار."
+                                )
+                        else:
+                            sug = entry - (entry - price) * 0.45
+                            if sug < sl:
+                                trail_key, trail_msg = "trail_lock", (
+                                    f"📌 <b>Trailing تهاجمی‌تر</b>\n"
+                                    f"<code>{esc(symbol)}</code> سود ≈ {pnl_pct:.2f}%\n"
+                                    f"پیشنهاد SL قفل سود: <code>{pfmt(sug)}</code>\n"
+                                    f"⚠️ فقط دستی — بدون سفارش خودکار."
+                                )
+                    if trail_key and trail_msg:
+                        safe_send_message(bot, uid, trail_msg, important=True)
+                        user_alerts[trail_key] = True
                     alerts[uid_str] = user_alerts
                 except Exception as e:
                     print("Monitor pos:", e)
@@ -1529,7 +1578,7 @@ def detect_stop_hunt(df, lookback=24):
                 "type": "bullish_sweep",
                 "level": swing_low,
                 "extreme": wick_low,
-                "note": f"Stop Hunt لانگ: جاروب زیر {pfmt(swing_low)} و برگشت",
+                "note": f"Liquidity Grab / Stop Hunt لانگ: جاروب SSL زیر {pfmt(swing_low)} + شادو بلند و برگشت",
                 "ok": True,
             })
             return out
@@ -1540,7 +1589,7 @@ def detect_stop_hunt(df, lookback=24):
                 "type": "bearish_sweep",
                 "level": swing_high,
                 "extreme": wick_high,
-                "note": f"Stop Hunt شورت: جاروب بالای {pfmt(swing_high)} و برگشت",
+                "note": f"Liquidity Grab / Stop Hunt شورت: جاروب BSL بالای {pfmt(swing_high)} + شادو بلند و برگشت",
                 "ok": True,
             })
             return out
@@ -1554,7 +1603,7 @@ def detect_stop_hunt(df, lookback=24):
                 "type": "bullish_sweep",
                 "level": swing_low,
                 "extreme": min(wick_low, wick_low2),
-                "note": f"Stop Hunt لانگ (تأیید ۲ کندل) زیر {pfmt(swing_low)}",
+                "note": f"Liquidity Grab لانگ (۲ کندل) زیر {pfmt(swing_low)}",
                 "ok": True,
             })
             return out
@@ -1564,7 +1613,7 @@ def detect_stop_hunt(df, lookback=24):
                 "type": "bearish_sweep",
                 "level": swing_high,
                 "extreme": max(wick_high, wick_high2),
-                "note": f"Stop Hunt شورت (تأیید ۲ کندل) بالای {pfmt(swing_high)}",
+                "note": f"Liquidity Grab شورت (۲ کندل) بالای {pfmt(swing_high)}",
                 "ok": True,
             })
             return out
