@@ -2627,6 +2627,112 @@ def detect_order_blocks(df, lookback=40):
     return blocks[:4]
 
 
+def detect_breaker_block(df, lookback=45):
+    """
+    Breaker Block: Order Block که شکسته می‌شود و از سمت مخالف ریتست می‌شود
+    (نقش حمایت ↔ مقاومت عوض می‌شود) — ناحیه واکنش با احتمال بالا.
+    """
+    out = {"ok": False, "type": None, "low": None, "high": None, "note": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    price = float(sub["close"].iloc[-1])
+    n = len(sub)
+    # پیدا کردن OB کاندید در نیمه اول و شکست+ریتست در نیمه دوم
+    for i in range(2, n // 2):
+        o, h, l, c = [float(sub[x].iloc[i]) for x in ("open", "high", "low", "close")]
+        body = abs(c - o)
+        if body < atr * 0.5:
+            continue
+        # Bullish OB که بعداً از بالا شکسته شده و از پایین ریتست شده → Breaker نزولی (مقاومت)
+        if c > o:
+            zone_lo, zone_hi = l, max(o, c)
+            # شکست به پایین بعد از OB
+            broken = False
+            retest = False
+            for j in range(i + 2, n):
+                cj = float(sub["close"].iloc[j])
+                hj = float(sub["high"].iloc[j])
+                lj = float(sub["low"].iloc[j])
+                if not broken and cj < zone_lo - atr * 0.05:
+                    broken = True
+                    continue
+                if broken and lj <= zone_hi and hj >= zone_lo:
+                    retest = True
+                    break
+            if broken and retest and price <= zone_hi + atr * 0.3:
+                out.update({
+                    "ok": True, "type": "bearish_breaker",
+                    "low": zone_lo, "high": zone_hi,
+                    "note": f"Breaker Block نزولی (OB شکسته→مقاومت) {pfmt(zone_lo)}–{pfmt(zone_hi)}",
+                })
+                return out
+        # Bearish OB که بعداً از پایین شکسته و از بالا ریتست → Breaker صعودی
+        if c < o:
+            zone_lo, zone_hi = min(o, c), h
+            broken = False
+            retest = False
+            for j in range(i + 2, n):
+                cj = float(sub["close"].iloc[j])
+                hj = float(sub["high"].iloc[j])
+                lj = float(sub["low"].iloc[j])
+                if not broken and cj > zone_hi + atr * 0.05:
+                    broken = True
+                    continue
+                if broken and hj >= zone_lo and lj <= zone_hi:
+                    retest = True
+                    break
+            if broken and retest and price >= zone_lo - atr * 0.3:
+                out.update({
+                    "ok": True, "type": "bullish_breaker",
+                    "low": zone_lo, "high": zone_hi,
+                    "note": f"Breaker Block صعودی (OB شکسته→حمایت) {pfmt(zone_lo)}–{pfmt(zone_hi)}",
+                })
+                return out
+    return out
+
+
+def detect_price_gaps(df, lookback=20):
+    """
+    گپ قیمتی بین کلوز کندل قبلی و اوپن کندل فعلی (در کریپتو کمتر از سهام، اما روی ۴H/روزانه دیده می‌شود).
+    """
+    out = {"ok": False, "gaps": [], "note": None}
+    if df is None or len(df) < 5:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    gaps = []
+    for i in range(1, len(sub)):
+        prev_c = float(sub["close"].iloc[i - 1])
+        cur_o = float(sub["open"].iloc[i])
+        gap = cur_o - prev_c
+        if abs(gap) >= atr * 0.25:
+            kind = "gap_up" if gap > 0 else "gap_down"
+            gaps.append({
+                "type": kind,
+                "from": prev_c,
+                "to": cur_o,
+                "size": abs(gap),
+            })
+    if not gaps:
+        return out
+    last = gaps[-1]
+    out.update({
+        "ok": True,
+        "gaps": gaps[-3:],
+        "note": (
+            f"{'Gap Up' if last['type'] == 'gap_up' else 'Gap Down'} "
+            f"{pfmt(last['from'])}→{pfmt(last['to'])} (اندازه {pfmt(last['size'])})"
+        ),
+    })
+    return out
+
+
 def detect_retest_patterns(df, lookback=50):
     """
     الگوهای شکست+ریتست (مثلث، وج، پرچم) — تشخیص تقریبی هندسی.
@@ -4209,6 +4315,8 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         retest_pat = detect_retest_patterns(df_4h, lookback=50)
         wolfe = detect_wolfe_hint(df_4h, lookback=40)
         obs = detect_order_blocks(df_4h)
+        breaker = detect_breaker_block(df_4h, lookback=45)
+        gaps = detect_price_gaps(df_4h, lookback=24)
         hidden_div = detect_hidden_divergence(df_4h, lookback=40)
         bos_choch = detect_bos_choch(df_4h, lookback=40)
         pa_trigger = detect_pa_trigger(df_4h, lookback=8)
@@ -4394,6 +4502,19 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         for z in (demand_zones or [])[-3:]:
             if z.get("note"):
                 reasons.append(z["note"])
+        # Breaker Block
+        if breaker and breaker.get("ok"):
+            if breaker.get("type") == "bullish_breaker" and higher == "صعودی":
+                score = min(100, score + 5)
+                reasons.append(breaker.get("note"))
+            elif breaker.get("type") == "bearish_breaker" and higher == "نزولی":
+                score = min(100, score + 5)
+                reasons.append(breaker.get("note"))
+            else:
+                reasons.append(breaker.get("note") or "Breaker")
+        # Gap
+        if gaps and gaps.get("ok"):
+            reasons.append(gaps.get("note") or "Gap")
 
         onchain = None
         if symbol in ("BTCUSDT", "BTCUSD", "BTC"):
@@ -4678,6 +4799,10 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                     for o in obs
                 ]
             )
+        if breaker and breaker.get("ok"):
+            detail2 += f"\n\n🧱 <b>Breaker Block</b>: {esc(breaker.get('note'))}"
+        if gaps and gaps.get("ok"):
+            detail2 += f"\n📭 <b>Gap</b>: {esc(gaps.get('note'))}"
         if hidden_div and (hidden_div.get("ok") or hidden_div.get("note")):
             detail2 += f"\n\n📉 <b>واگرایی</b>: {esc(hidden_div.get('note'))}"
         if bos_choch and bos_choch.get("ok"):
