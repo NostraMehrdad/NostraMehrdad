@@ -2733,6 +2733,113 @@ def detect_price_gaps(df, lookback=20):
     return out
 
 
+def calc_cci(df, period=20):
+    """Commodity Channel Index — تغییر روند نسبت به میانگین."""
+    if df is None or len(df) < period + 2:
+        return None
+    tp = (df["high"] + df["low"] + df["close"]) / 3.0
+    sma = tp.rolling(period).mean()
+    mad = tp.rolling(period).apply(lambda x: np.mean(np.abs(x - np.mean(x))), raw=True)
+    cci = (tp - sma) / (0.015 * mad.replace(0, np.nan))
+    return cci
+
+
+def cci_signal(df, period=20):
+    """
+    CCI برای هم‌راستایی (نه سیگنال تنها):
+    عبور از −100 به بالا ≈ شروع مومنتوم صعودی
+    عبور از +100 به پایین ≈ شروع مومنتوم نزولی
+    """
+    out = {"ok": False, "value": None, "bias": None, "note": None}
+    series = calc_cci(df, period=period)
+    if series is None or len(series) < 3:
+        return out
+    v = float(series.iloc[-1])
+    prev = float(series.iloc[-2])
+    if np.isnan(v) or np.isnan(prev):
+        return out
+    bias, note = "خنثی", f"CCI {v:.0f}"
+    if prev <= -100 and v > -100:
+        bias, note = "صعودی", f"CCI عبور از −100 → {v:.0f} (احتمال شروع مومنتوم صعودی)"
+    elif prev >= 100 and v < 100:
+        bias, note = "نزولی", f"CCI عبور از +100 → {v:.0f} (احتمال شروع مومنتوم نزولی)"
+    elif v > 100:
+        bias, note = "صعودی", f"CCI {v:.0f} ناحیه صعودی"
+    elif v < -100:
+        bias, note = "نزولی", f"CCI {v:.0f} ناحیه نزولی"
+    out.update({"ok": True, "value": v, "bias": bias, "note": note})
+    return out
+
+
+def detect_double_bottom_top(df, lookback=50):
+    """
+    Double Bottom / Double Top برای تأیید شروع روند جدید:
+    دو کف نزدیک + شکست سقف میانی = تأیید صعود
+    دو سقف نزدیک + شکست کف میانی = تأیید نزول
+    """
+    out = {"ok": False, "pattern": None, "direction": None, "note": None, "neckline": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.4)
+    if len(nodes) < 4:
+        return out
+    price = float(sub["close"].iloc[-1])
+    lows = [n for n in nodes if n["type"] == "low"]
+    highs = [n for n in nodes if n["type"] == "high"]
+    # Double Bottom: دو کف نزدیک
+    if len(lows) >= 2 and len(highs) >= 1:
+        l1, l2 = lows[-2], lows[-1]
+        if abs(l1["price"] - l2["price"]) <= atr * 0.6 and l2["index"] > l1["index"]:
+            # گردن: بالاترین سقف بین دو کف
+            mid_highs = [h for h in highs if l1["index"] < h["index"] < l2["index"]]
+            if not mid_highs:
+                mid_highs = [h for h in highs if h["index"] > l1["index"]]
+            if mid_highs:
+                neck = max(h["price"] for h in mid_highs)
+                if price > neck:
+                    out.update({
+                        "ok": True, "pattern": "double_bottom", "direction": "bullish",
+                        "neckline": neck,
+                        "note": f"Double Bottom تأیید + شکست سقف میانی {pfmt(neck)} → روند جدید صعودی محتمل",
+                    })
+                    return out
+                elif abs(price - neck) / price < 0.015:
+                    out.update({
+                        "ok": True, "pattern": "double_bottom_forming", "direction": "bullish",
+                        "neckline": neck,
+                        "note": f"Double Bottom در حال تشکیل — نزدیک گردن {pfmt(neck)}",
+                    })
+                    return out
+    # Double Top
+    if len(highs) >= 2 and len(lows) >= 1:
+        h1, h2 = highs[-2], highs[-1]
+        if abs(h1["price"] - h2["price"]) <= atr * 0.6 and h2["index"] > h1["index"]:
+            mid_lows = [l for l in lows if h1["index"] < l["index"] < h2["index"]]
+            if not mid_lows:
+                mid_lows = [l for l in lows if l["index"] > h1["index"]]
+            if mid_lows:
+                neck = min(l["price"] for l in mid_lows)
+                if price < neck:
+                    out.update({
+                        "ok": True, "pattern": "double_top", "direction": "bearish",
+                        "neckline": neck,
+                        "note": f"Double Top تأیید + شکست کف میانی {pfmt(neck)} → روند جدید نزولی محتمل",
+                    })
+                    return out
+                elif abs(price - neck) / price < 0.015:
+                    out.update({
+                        "ok": True, "pattern": "double_top_forming", "direction": "bearish",
+                        "neckline": neck,
+                        "note": f"Double Top در حال تشکیل — نزدیک گردن {pfmt(neck)}",
+                    })
+                    return out
+    return out
+
+
 def detect_retest_patterns(df, lookback=50):
     """
     الگوهای شکست+ریتست (مثلث، وج، پرچم) — تشخیص تقریبی هندسی.
@@ -4317,6 +4424,8 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         obs = detect_order_blocks(df_4h)
         breaker = detect_breaker_block(df_4h, lookback=45)
         gaps = detect_price_gaps(df_4h, lookback=24)
+        cci_ctx = cci_signal(df_4h, period=20)
+        dbl = detect_double_bottom_top(df_4h, lookback=50)
         hidden_div = detect_hidden_divergence(df_4h, lookback=40)
         bos_choch = detect_bos_choch(df_4h, lookback=40)
         pa_trigger = detect_pa_trigger(df_4h, lookback=8)
@@ -4515,6 +4624,26 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         # Gap
         if gaps and gaps.get("ok"):
             reasons.append(gaps.get("note") or "Gap")
+        # CCI
+        if cci_ctx and cci_ctx.get("ok"):
+            if cci_ctx.get("bias") == higher:
+                score = min(100, score + 3)
+                reasons.append(cci_ctx.get("note"))
+            elif cci_ctx.get("bias") in ("صعودی", "نزولی") and higher in ("صعودی", "نزولی") and cci_ctx.get("bias") != higher:
+                score = max(0, score - 2)
+                risks.append(f"CCI خلاف: {cci_ctx.get('note')}")
+            else:
+                reasons.append(cci_ctx.get("note") or "CCI")
+        # Double Bottom / Top — تأیید روند جدید
+        if dbl and dbl.get("ok"):
+            if dbl.get("direction") == "bullish" and higher == "صعودی":
+                score = min(100, score + 6)
+                reasons.append(dbl.get("note"))
+            elif dbl.get("direction") == "bearish" and higher == "نزولی":
+                score = min(100, score + 6)
+                reasons.append(dbl.get("note"))
+            else:
+                reasons.append(dbl.get("note") or "Double pattern")
 
         onchain = None
         if symbol in ("BTCUSDT", "BTCUSD", "BTC"):
@@ -4803,6 +4932,10 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             detail2 += f"\n\n🧱 <b>Breaker Block</b>: {esc(breaker.get('note'))}"
         if gaps and gaps.get("ok"):
             detail2 += f"\n📭 <b>Gap</b>: {esc(gaps.get('note'))}"
+        if cci_ctx and cci_ctx.get("ok"):
+            detail2 += f"\n📊 <b>CCI</b>: {esc(cci_ctx.get('note'))}"
+        if dbl and dbl.get("ok"):
+            detail2 += f"\n🔁 <b>روند جدید</b>: {esc(dbl.get('note'))}"
         if hidden_div and (hidden_div.get("ok") or hidden_div.get("note")):
             detail2 += f"\n\n📉 <b>واگرایی</b>: {esc(hidden_div.get('note'))}"
         if bos_choch and bos_choch.get("ok"):
