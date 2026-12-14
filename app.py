@@ -110,9 +110,9 @@ HEADERS = {
 user_last_request = defaultdict(float)
 
 DISCLAIMER = (
-    "⚠️ تحلیل آماری است، نه توصیه مالی. ورود خودکار انجام نمی‌شود؛ "
-    "فقط با دستور شما (<code>/confirm</code>). داده عمدتاً عمومی است و با XT.com ممکن است فرق داشته باشد."
+    "⚠️ این تحلیل آماری است نه توصیه مالی؛ ورود خودکار انجام نمی‌شود و تصمیم نهایی با خودت است."
 )
+FOOTER_ONCE = DISCLAIMER  # فقط یک‌بار در پایان تحلیل
 
 def esc(x):
     return html.escape(str(x) if x is not None else "")
@@ -301,12 +301,9 @@ def build_beginner_action_card(
 
     lines += [
         "",
-        "💡 <b>یادآوری</b>",
-        "• ربات دستیار است، نه جایگزین تصمیم تو",
-        "• فقط با پول اضافی که از دست دادنش زندگی‌ات را به هم نمی‌زند ترید کن",
-        "• ژورنال بگیر: <code>/confirm</code> و <code>/performance</code>",
+        "💡 ژورنال: <code>/confirm</code> · عملکرد: <code>/performance</code>",
         "",
-        DISCLAIMER,
+        FOOTER_ONCE,
     ]
     return "\n".join(lines)
 
@@ -1221,7 +1218,7 @@ def monitor_positions(bot: Bot):
                             f"📍 ترجیح: صبر برای پولبک به منطقه ورود (اگر تعریف شده).\n"
                             f"⏱ فرصت واکنش داری — سفارش را خودت روی XT.com بزن.\n"
                             f"⛔ ربات ورود خودکار نمی‌کند.\n"
-                            f"<code>/confirm</code> فقط ثبت ژورنال\n\n{DISCLAIMER}"
+                            f"<code>/confirm</code> فقط ثبت ژورنال"
                         ),
                         important=True,
                     )
@@ -1342,9 +1339,160 @@ def monitor_positions(bot: Bot):
                                     save_json(ALERT_STATE_FILE, alerts)
             except Exception as e:
                 print("Watchlist monitor:", e)
+
+            # اسکن خودکار جفت‌های پیش‌فرض برای مشترکین (حتی با تلگرام بسته)
+            try:
+                quick_default_signal_scan(bot, alerts)
+            except Exception as e:
+                print("Default scan:", e)
         except Exception as e:
             print("Monitor loop:", e)
         time.sleep(MONITOR_INTERVAL)
+
+
+# فاصله اسکن خودکار پیش‌فرض‌ها (ثانیه)
+DEFAULT_SCAN_INTERVAL = 600  # ۱۰ دقیقه
+_last_default_scan = 0.0
+
+
+def list_active_subscriber_uids():
+    uids = set(ADMIN_IDS)
+    users = load_json(USERS_FILE)
+    now = datetime.now(timezone.utc)
+    for k, v in (users or {}).items():
+        try:
+            if now < datetime.fromisoformat(v["expiry"]):
+                uids.add(int(k))
+        except Exception:
+            continue
+    return list(uids)
+
+
+def ensure_default_watchlist(uid):
+    """جفت‌های پیش‌فرض همیشه در واچ‌لیست کاربر برای هشدار بمانند."""
+    try:
+        add_to_watchlist(uid, list(DEFAULT_SYMBOLS))
+    except Exception:
+        pass
+
+
+def quick_default_signal_scan(bot: Bot, alerts_state=None):
+    """
+    هر ~۱۰ دقیقه جفت‌های پیش‌فرض را روی ۴H بسته‌شده چک می‌کند.
+    در صورت امتیاز بالا / نزدیک سیگنال به مشترکین نوتیف می‌فرستد (حتی اگر اپ بسته باشد).
+    ورود خودکار ندارد.
+    """
+    global _last_default_scan
+    now_ts = time.time()
+    if now_ts - _last_default_scan < DEFAULT_SCAN_INTERVAL:
+        return
+    _last_default_scan = now_ts
+
+    uids = list_active_subscriber_uids()
+    if not uids:
+        return
+
+    for uid in uids:
+        ensure_default_watchlist(uid)
+
+    session = get_market_session()
+    for symbol in DEFAULT_SYMBOLS:
+        try:
+            raw = fetch_klines(symbol, "4h", limit=120)
+            if raw is None or len(raw) < 40:
+                continue
+            df = closed_klines(raw)
+            if df is None or len(df) < 30:
+                continue
+            df = df.copy()
+            df["rsi"] = safe_rsi(df["close"])
+            df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
+            df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+            price = float(df["close"].iloc[-1])
+            rsi = float(df["rsi"].iloc[-1])
+            geo = analyze_nds(df)
+            higher = (geo or {}).get("bias") or "خنثی"
+            score = 50.0
+            reasons = []
+            if geo and geo.get("trade_allowed"):
+                score += 18
+                reasons.append(geo.get("reason") or "NDS")
+            if higher == "صعودی" and rsi < 65:
+                score += 8
+            if higher == "نزولی" and rsi > 35:
+                score += 8
+            e20, e50 = float(df["ema20"].iloc[-1]), float(df["ema50"].iloc[-1])
+            if higher == "صعودی" and e20 > e50 and price > e20:
+                score += 6
+            if higher == "نزولی" and e20 < e50 and price < e20:
+                score += 6
+            fake = detect_fake_breakout(df, lookback=24)
+            if fake and fake.get("ok"):
+                score += 4
+                reasons.append(fake.get("note") or "FakeBO")
+            sh = detect_stop_hunt(df, lookback=20)
+            if sh and sh.get("ok"):
+                score += 4
+                reasons.append(sh.get("note") or "LiqGrab")
+            score = max(0, min(100, score))
+
+            direction = None
+            if score >= 72 and higher == "صعودی" and (geo or {}).get("trade_allowed"):
+                direction = "LONG"
+            elif score >= 72 and higher == "نزولی" and (geo or {}).get("trade_allowed"):
+                direction = "SHORT"
+
+            candle_ts = last_closed_candle_ts(raw)
+            for uid in uids:
+                try:
+                    if get_open_position(uid):
+                        continue
+                    ua_key = str(uid)
+                    # پیش‌هشدار
+                    if direction is None and score >= PRE_ALERT_SCORE_MIN and can_send_pre_alert(uid, symbol):
+                        mark_pre_alert(uid, symbol, score, "auto-scan")
+                        safe_send_message(
+                            bot, uid,
+                            (
+                                f"🔔 <b>Pre-Alert خودکار | {esc(symbol)}</b>\n"
+                                f"امتیاز ≈ <code>{int(score)}</code> | بایاس {esc(higher)}\n"
+                                f"قیمت <code>{pfmt(price)}</code> | سشن {esc(session.get('name'))}\n"
+                                f"هنوز سیگنال قطعی نیست.\n"
+                                f"<code>/predict {esc(symbol)}</code> یا <code>/now {esc(symbol)} 15m</code>"
+                            ),
+                            important=True,
+                        )
+                        continue
+                    # سیگنال قوی‌تر
+                    if direction and candle_ts:
+                        if was_notified(uid, symbol, candle_ts):
+                            continue
+                        mark_notified(uid, symbol, candle_ts)
+                        atr = float(calc_atr(df).iloc[-1] or price * 0.01)
+                        if direction == "LONG":
+                            entry, sl, tp = price, price - atr * 1.2, price + atr * 2.0
+                        else:
+                            entry, sl, tp = price, price + atr * 1.2, price - atr * 2.0
+                        safe_send_message(
+                            bot, uid,
+                            (
+                                f"🚨 <b>هشدار سیگنال خودکار | {esc(symbol)}</b>\n"
+                                f"{'🟢 LONG' if direction == 'LONG' else '🔴 SHORT'}\n"
+                                f"امتیاز <code>{int(score)}</code> | NDS {esc(higher)}\n"
+                                f"ورود حدود <code>{pfmt(entry)}</code>\n"
+                                f"SL <code>{pfmt(sl)}</code> | TP <code>{pfmt(tp)}</code>\n"
+                                f"سشن: {esc(session.get('name'))}\n"
+                                f"⛔ ورود خودکار نیست — اول <code>/predict {esc(symbol)}</code> بزن\n"
+                                f"ثبت ژورنال بعد از ورود دستی: <code>/confirm</code>"
+                            ),
+                            important=True,
+                        )
+                except Exception as e:
+                    print(f"scan notify {uid} {symbol}:", e)
+            time.sleep(0.8)
+        except Exception as e:
+            print(f"scan {symbol}:", e)
+
 
 def fetch_klines(symbol, interval, limit=300):
     try:
@@ -3914,12 +4062,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"جفت‌های پیش‌فرض: <code>{'</code> · <code>'.join(DEFAULT_SYMBOLS)}</code>\n\n"
         "⛔ <b>ورود خودکار هرگز انجام نمی‌شود.</b>\n"
         "• سوئینگ: کندل بسته‌شده ۴H → <code>/predict</code>\n"
-        "• اسکالپ: ۵m/۱۵m/۳۰m + HTF → <code>/scalp</code>\n"
-        "• شورا + Risk Gate داخل همان تحلیل‌ها\n"
-        "• ژورنال خودکار با SL/TP | دستی: <code>/confirm</code>\n\n"
+        "• ترید لحظه‌ای: <code>/now</code> یا <code>/scalp</code> (جفت + ۵/۱۵/۳۰m)\n"
+        "• هشدار خودکار جفت‌های پیش‌فرض حتی با اپ بسته\n"
+        "• ژورنال: <code>/confirm</code>\n\n"
         "📋 <b>دستورات اصلی</b>\n"
         "<code>/predict</code> — تحلیل کامل + شورا + نمودار\n"
-        "<code>/scalp</code> — اسکالپ کوتاه‌مدت\n"
+        "<code>/now</code> — ترید لحظه‌ای (پرسش جفت + تایم‌فریم)\n"
+        "<code>/scalp</code> — همان مسیر کوتاه‌مدت\n"
         "<code>/nds</code> — ساختار NDS\n"
         "<code>/councilstats</code> — آمار دقت شورا\n"
         "<code>/confirm</code> — ثبت ژورنال پوزیشن\n"
@@ -5119,7 +5268,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 f"• SL و TP مشخص؟\n"
                 f"• ریسک ≤ حد مجاز؟\n"
                 f"• پوزیشن دیگر باز نیست؟\n"
-                f"• سشن مناسب است؟\n\n{DISCLAIMER}",
+                f"• سشن مناسب است؟",
                 parse_mode="HTML",
             )
         elif open_pos:
@@ -5142,7 +5291,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             msg = "⏸ ورود پیشنهادی نیست."
             if pre_sent:
                 msg += "\n(Pre-Alert ارسال شد)"
-            await update.message.reply_text(f"{msg}\n{DISCLAIMER}", parse_mode="HTML")
+            await update.message.reply_text(msg, parse_mode="HTML")
 
         # جمع‌بندی مبتدی — همیشه یک پیام جدا
         try:
@@ -5185,7 +5334,7 @@ def normalize_scalp_tf(raw: str) -> str | None:
     return aliases.get(t)
 
 async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """فرمان اسکالپ: جفت + TF در [5m,15m,30m]"""
+    """فرمان اسکالپ / ترید لحظه‌ای: پرسش جفت + TF در [5m,15m,30m]"""
     if not is_private(update):
         return
     uid = update.effective_user.id
@@ -5195,9 +5344,11 @@ async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_subscribed(uid) and not is_admin(uid):
         await update.message.reply_text("❌ دسترسی ندارید. /buy")
         return
+    ensure_default_watchlist(uid)
     args = context.args or []
     symbol = None
     tf = None
+    # پشتیبانی /now BTCUSDT 15m
     if len(args) >= 1:
         symbol = args[0].upper().replace("/", "").replace("-", "")
         if not symbol.endswith("USDT") and not symbol.endswith("USD"):
@@ -5217,13 +5368,13 @@ async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         row2 = [InlineKeyboardButton(s, callback_data=f"scalp_sym:{s}") for s in DEFAULT_SYMBOLS[3:]]
         kb = InlineKeyboardMarkup([row1, row2] if row2 else [row1])
         await update.message.reply_text(
-            "⚡ <b>اسکالپ کوتاه‌مدت</b>\n"
-            "جفت‌ارز را بفرست یا از دکمه‌ها انتخاب کن:\n"
+            "⚡ <b>ترید لحظه‌ای / کوتاه‌مدت</b>\n"
+            "۱) کدام جفت‌ارز؟\n"
+            "۲) بعد کدام تایم‌فریم ورود؟ (۵m / ۱۵m / ۳۰m)\n\n"
+            "جفت را بفرست یا از دکمه‌ها انتخاب کن:\n"
             + " · ".join(f"<code>{s}</code>" for s in DEFAULT_SYMBOLS)
-            + "\n\nسلسله‌مراتب ورود:\n"
-            "• ۵m ← تحلیل ۱H (+۴H)\n"
-            "• ۱۵m ← تحلیل ۴H\n"
-            "• ۳۰m ← تحلیل ۴H (+۱H)\n"
+            + "\n\nمثال سریع: <code>/now BTCUSDT 15m</code>\n"
+            "تحلیل روی داده لحظه‌ای + فیلتر HTF است.\n"
             "⛔ ورود خودکار نیست.",
             parse_mode="HTML", reply_markup=kb,
         )
@@ -5238,9 +5389,14 @@ async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton("30m", callback_data=f"scalp_tf:{symbol}:30m")],
     ])
     await update.message.reply_text(
-        f"جفت: <code>{esc(symbol)}</code>\nتایم‌فریم ورود را انتخاب کن:",
+        f"جفت: <code>{esc(symbol)}</code>\nحالا تایم‌فریم ورود را انتخاب کن (۵ / ۱۵ / ۳۰ دقیقه):",
         parse_mode="HTML", reply_markup=kb,
     )
+
+
+async def now_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """فرمان ترید لحظه‌ای — همان مسیر اسکالپ با پرسش جفت و تایم‌فریم."""
+    await scalp_command(update, context)
 
 async def scalp_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """پاسخ متنی وقتی منتظر جفت یا TF هستیم."""
@@ -5699,8 +5855,7 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
                 f"• حجم ضعیف یا سشن {esc(session['name'])} اگر quality=low → سایز را نصف کن\n"
                 f"• اسپرد/اسلیپیج XT را در نظر بگیر؛ ورود مارکت عجله‌ای نکن\n\n"
                 f"⛔ ربات سفارش ثبت نمی‌کند. فقط طرح است.\n"
-                f"<code>/confirm</code> فقط برای ژورنال بعد از ورود دستی.\n\n"
-                f"{DISCLAIMER}"
+                f"<code>/confirm</code> فقط برای ژورنال بعد از ورود دستی."
             )
             await msg.reply_text(plan, parse_mode="HTML")
             await msg.reply_text(
@@ -5713,7 +5868,7 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         elif open_pos:
             await msg.reply_text("ℹ️ پوزیشن باز داری — فقط تحلیل اسکالپ.")
         else:
-            await msg.reply_text(f"⏸ ورود اسکالپ پیشنهادی نیست.\n{DISCLAIMER}", parse_mode="HTML")
+            await msg.reply_text("⏸ ورود اسکالپ پیشنهادی نیست.", parse_mode="HTML")
 
         try:
             beginner_msg = build_beginner_action_card(
@@ -5760,7 +5915,7 @@ def main():
     for cmd, handler in [
         ("start", start), ("buy", buy), ("status", status_cmd), ("tools", tools), ("news", news_command),
         ("onchain", onchain_command), ("predict", predict_command), ("nds", nds_command), ("market", market_command),
-        ("scalp", scalp_command), ("short", scalp_command),
+        ("scalp", scalp_command), ("short", scalp_command), ("now", now_command), ("live", now_command),
         ("alert", alert_cmd), ("alerts", alerts_cmd), ("removealert", removealert_cmd),
         ("log", log_trade), ("performance", performance), ("councilstats", councilstats_cmd),
         ("position", position_cmd), ("close", close_cmd),
