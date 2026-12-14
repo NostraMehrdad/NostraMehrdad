@@ -1458,7 +1458,7 @@ def quick_default_signal_scan(bot: Bot, alerts_state=None):
                                 f"امتیاز ≈ <code>{int(score)}</code> | بایاس {esc(higher)}\n"
                                 f"قیمت <code>{pfmt(price)}</code> | سشن {esc(session.get('name'))}\n"
                                 f"هنوز سیگنال قطعی نیست.\n"
-                                f"<code>/predict {esc(symbol)}</code> یا <code>/now {esc(symbol)} 15m</code>"
+                                f"<code>/predict {esc(symbol)}</code> یا <code>/scalp {esc(symbol)} 15m</code>"
                             ),
                             important=True,
                         )
@@ -2950,6 +2950,43 @@ def detect_breaker_block(df, lookback=45):
     return out
 
 
+def volume_delta_proxy(df, lookback=12):
+    """
+    تقریب Footprint/Delta از کندل بایننس:
+    taker_base ≈ حجم خرید تهاجمی؛ sell ≈ volume - taker_base
+    (جایگزین کامل footprint نیست؛ فقط فشار خرید/فروش نسبی)
+    """
+    out = {"ok": False, "delta": None, "bias": None, "note": None, "buy_share": None}
+    if df is None or len(df) < 3:
+        return out
+    if "taker_base" not in df.columns or "volume" not in df.columns:
+        return out
+    sub = df.tail(lookback)
+    vol = sub["volume"].astype(float)
+    buy = sub["taker_base"].astype(float).clip(lower=0)
+    # گاهی taker_base > volume به خاطر ناهماهنگی — محدود کن
+    buy = buy.where(buy <= vol, vol)
+    sell = (vol - buy).clip(lower=0)
+    total_vol = float(vol.sum())
+    if total_vol <= 0:
+        return out
+    total_buy = float(buy.sum())
+    total_sell = float(sell.sum())
+    delta = total_buy - total_sell
+    buy_share = total_buy / total_vol
+    if buy_share >= 0.55:
+        bias = "صعودی"
+        note = f"Delta تقریبی مثبت ({delta:,.0f}) | سهم خرید ≈ {buy_share*100:.0f}% → فشار خریدار"
+    elif buy_share <= 0.45:
+        bias = "نزولی"
+        note = f"Delta تقریبی منفی ({delta:,.0f}) | سهم خرید ≈ {buy_share*100:.0f}% → فشار فروشنده"
+    else:
+        bias = "خنثی"
+        note = f"Delta متعادل ({delta:,.0f}) | سهم خرید ≈ {buy_share*100:.0f}%"
+    out.update({"ok": True, "delta": delta, "bias": bias, "note": note, "buy_share": buy_share})
+    return out
+
+
 def detect_price_gaps(df, lookback=20):
     """
     گپ قیمتی بین کلوز کندل قبلی و اوپن کندل فعلی (در کریپتو کمتر از سهام، اما روی ۴H/روزانه دیده می‌شود).
@@ -4061,14 +4098,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🕒 سشن: <b>{esc(sess['name'])}</b> (UTC {sess['utc_hour']:02d})\n"
         f"جفت‌های پیش‌فرض: <code>{'</code> · <code>'.join(DEFAULT_SYMBOLS)}</code>\n\n"
         "⛔ <b>ورود خودکار هرگز انجام نمی‌شود.</b>\n"
-        "• سوئینگ: کندل بسته‌شده ۴H → <code>/predict</code>\n"
-        "• ترید لحظه‌ای: <code>/now</code> یا <code>/scalp</code> (جفت + ۵/۱۵/۳۰m)\n"
+        "• سوئینگ (روزها/هفته‌ها): <code>/predict</code> روی ۴H\n"
+        "• اسکالپ (دقایق): <code>/scalp</code> روی ۵/۱۵/۳۰m\n"
         "• هشدار خودکار جفت‌های پیش‌فرض حتی با اپ بسته\n"
         "• ژورنال: <code>/confirm</code>\n\n"
         "📋 <b>دستورات اصلی</b>\n"
-        "<code>/predict</code> — تحلیل کامل + شورا + نمودار\n"
-        "<code>/now</code> — ترید لحظه‌ای (پرسش جفت + تایم‌فریم)\n"
-        "<code>/scalp</code> — همان مسیر کوتاه‌مدت\n"
+        "<code>/predict</code> — سوئینگ / تحلیل کامل + شورا + نمودار\n"
+        "<code>/scalp</code> — اسکالپ کوتاه‌مدت (جفت + تایم‌فریم)\n"
         "<code>/nds</code> — ساختار NDS\n"
         "<code>/councilstats</code> — آمار دقت شورا\n"
         "<code>/confirm</code> — ثبت ژورنال پوزیشن\n"
@@ -4680,6 +4716,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         obs = detect_order_blocks(df_4h)
         breaker = detect_breaker_block(df_4h, lookback=45)
         gaps = detect_price_gaps(df_4h, lookback=24)
+        vdelta = volume_delta_proxy(df_4h, lookback=12)
         cci_ctx = cci_signal(df_4h, period=20)
         dbl = detect_double_bottom_top(df_4h, lookback=50)
         hidden_div = detect_hidden_divergence(df_4h, lookback=40)
@@ -4880,6 +4917,16 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         # Gap
         if gaps and gaps.get("ok"):
             reasons.append(gaps.get("note") or "Gap")
+        # Volume Delta (تقریب footprint)
+        if vdelta and vdelta.get("ok"):
+            if vdelta.get("bias") == higher:
+                score = min(100, score + 3)
+                reasons.append(vdelta.get("note"))
+            elif vdelta.get("bias") in ("صعودی", "نزولی") and higher in ("صعودی", "نزولی") and vdelta.get("bias") != higher:
+                score = max(0, score - 2)
+                risks.append(f"Delta خلاف: {vdelta.get('note')}")
+            else:
+                reasons.append(vdelta.get("note") or "Delta")
         # CCI
         if cci_ctx and cci_ctx.get("ok"):
             if cci_ctx.get("bias") == higher:
@@ -5188,6 +5235,8 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             detail2 += f"\n\n🧱 <b>Breaker Block</b>: {esc(breaker.get('note'))}"
         if gaps and gaps.get("ok"):
             detail2 += f"\n📭 <b>Gap</b>: {esc(gaps.get('note'))}"
+        if vdelta and vdelta.get("ok"):
+            detail2 += f"\n📈 <b>Volume Delta</b>: {esc(vdelta.get('note'))}"
         if cci_ctx and cci_ctx.get("ok"):
             detail2 += f"\n📊 <b>CCI</b>: {esc(cci_ctx.get('note'))}"
         if dbl and dbl.get("ok"):
@@ -5334,7 +5383,7 @@ def normalize_scalp_tf(raw: str) -> str | None:
     return aliases.get(t)
 
 async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """فرمان اسکالپ / ترید لحظه‌ای: پرسش جفت + TF در [5m,15m,30m]"""
+    """فرمان اسکالپ: پرسش جفت + TF در [5m,15m,30m]"""
     if not is_private(update):
         return
     uid = update.effective_user.id
@@ -5348,7 +5397,6 @@ async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     symbol = None
     tf = None
-    # پشتیبانی /now BTCUSDT 15m
     if len(args) >= 1:
         symbol = args[0].upper().replace("/", "").replace("-", "")
         if not symbol.endswith("USDT") and not symbol.endswith("USD"):
@@ -5360,7 +5408,6 @@ async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("scalp_wait_tf", None)
         await _run_scalp(update, uid, symbol, tf)
         return
-    # پرسش تعاملی
     if not symbol:
         context.user_data["scalp_wait_symbol"] = True
         context.user_data.pop("scalp_wait_tf", None)
@@ -5368,18 +5415,18 @@ async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         row2 = [InlineKeyboardButton(s, callback_data=f"scalp_sym:{s}") for s in DEFAULT_SYMBOLS[3:]]
         kb = InlineKeyboardMarkup([row1, row2] if row2 else [row1])
         await update.message.reply_text(
-            "⚡ <b>ترید لحظه‌ای / کوتاه‌مدت</b>\n"
-            "۱) کدام جفت‌ارز؟\n"
-            "۲) بعد کدام تایم‌فریم ورود؟ (۵m / ۱۵m / ۳۰m)\n\n"
-            "جفت را بفرست یا از دکمه‌ها انتخاب کن:\n"
+            "⚡ <b>اسکالپ کوتاه‌مدت</b>\n"
+            "جفت‌ارز را بفرست یا از دکمه‌ها انتخاب کن:\n"
             + " · ".join(f"<code>{s}</code>" for s in DEFAULT_SYMBOLS)
-            + "\n\nمثال سریع: <code>/now BTCUSDT 15m</code>\n"
-            "تحلیل روی داده لحظه‌ای + فیلتر HTF است.\n"
+            + "\n\nسلسله‌مراتب ورود:\n"
+            "• ۵m ← تحلیل ۱H (+۴H)\n"
+            "• ۱۵m ← تحلیل ۴H\n"
+            "• ۳۰m ← تحلیل ۴H (+۱H)\n"
+            "مثال: <code>/scalp BTCUSDT 15m</code>\n"
             "⛔ ورود خودکار نیست.",
             parse_mode="HTML", reply_markup=kb,
         )
         return
-    # symbol هست، TF نیست
     context.user_data["scalp_symbol"] = symbol
     context.user_data["scalp_wait_tf"] = True
     context.user_data.pop("scalp_wait_symbol", None)
@@ -5389,14 +5436,9 @@ async def scalp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
          InlineKeyboardButton("30m", callback_data=f"scalp_tf:{symbol}:30m")],
     ])
     await update.message.reply_text(
-        f"جفت: <code>{esc(symbol)}</code>\nحالا تایم‌فریم ورود را انتخاب کن (۵ / ۱۵ / ۳۰ دقیقه):",
+        f"جفت: <code>{esc(symbol)}</code>\nتایم‌فریم ورود را انتخاب کن:",
         parse_mode="HTML", reply_markup=kb,
     )
-
-
-async def now_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """فرمان ترید لحظه‌ای — همان مسیر اسکالپ با پرسش جفت و تایم‌فریم."""
-    await scalp_command(update, context)
 
 async def scalp_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """پاسخ متنی وقتی منتظر جفت یا TF هستیم."""
@@ -5915,7 +5957,7 @@ def main():
     for cmd, handler in [
         ("start", start), ("buy", buy), ("status", status_cmd), ("tools", tools), ("news", news_command),
         ("onchain", onchain_command), ("predict", predict_command), ("nds", nds_command), ("market", market_command),
-        ("scalp", scalp_command), ("short", scalp_command), ("now", now_command), ("live", now_command),
+        ("scalp", scalp_command), ("short", scalp_command),
         ("alert", alert_cmd), ("alerts", alerts_cmd), ("removealert", removealert_cmd),
         ("log", log_trade), ("performance", performance), ("councilstats", councilstats_cmd),
         ("position", position_cmd), ("close", close_cmd),
