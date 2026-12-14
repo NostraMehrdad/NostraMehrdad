@@ -204,6 +204,113 @@ def unique_lines(items, max_n=12):
             break
     return out
 
+
+def build_beginner_action_card(
+    symbol,
+    signal="⚪️ صبر",
+    direction=None,
+    is_strong=False,
+    score=0,
+    min_score=70,
+    entry=None,
+    sl=None,
+    tp=None,
+    rr=None,
+    higher_bias=None,
+    session=None,
+    open_pos=False,
+    risks=None,
+    reasons=None,
+    mode="swing",
+):
+    """
+    پیام جمع‌بندی برای مبتدی: باید / نباید / همین الان چه کار کند.
+    """
+    risks = risks or []
+    reasons = reasons or []
+    sess_name = (session or {}).get("name", "—")
+    sess_q = (session or {}).get("quality", "")
+    lines = [
+        f"📘 <b>جمع‌بندی مبتدی | {esc(symbol)}</b>",
+        f"حالت: <b>{'سوئینگ ۴H' if mode == 'swing' else 'اسکالپ'}</b> | سشن: <b>{esc(sess_name)}</b>",
+        f"سیگنال ربات: <b>{esc(signal)}</b> | امتیاز <code>{int(score)}</code>/{int(min_score)}",
+        f"بایاس بالاتر: <b>{esc(higher_bias or '—')}</b>",
+        "",
+    ]
+
+    # وضعیت کلی
+    if open_pos:
+        lines += [
+            "🟢 <b>وضعیت:</b> پوزیشن باز داری",
+            "✅ <b>بایدها</b>",
+            "• فقط مدیریت پوزیشن (SL/TP و trailing پیشنهادی)",
+            "• با <code>/position</code> وضعیت را چک کن",
+            "• تا بسته شدن، سیگنال جدید را ورود نکن",
+            "❌ <b>نبایدها</b>",
+            "• پوزیشن دوم روی همین یا خلاف جهت باز نکن",
+            "• به خاطر هیجان، SL را جابه‌جا نکن مگر طبق Trailing",
+            "",
+            "👉 <b>همین الان:</b> صبر + رصد نوتیف خطر/سود",
+        ]
+    elif is_strong and direction in ("LONG", "SHORT"):
+        side = "خرید (LONG)" if direction == "LONG" else "فروش (SHORT)"
+        lines += [
+            f"🟢 <b>وضعیت:</b> سیگنال قطعی {side}",
+            "✅ <b>بایدها</b>",
+            "• اول روی صرافی خودت چک کن (قیمت، اسپرد، مارجین)",
+            f"• ورود حدود <code>{pfmt(entry)}</code>" if entry is not None else "• ورود فقط روی سطح اعلام‌شده",
+            f"• حد ضرر <code>{pfmt(sl)}</code> را حتماً بگذار" if sl is not None else "• بدون حد ضرر وارد نشو",
+            f"• حد سود <code>{pfmt(tp)}</code>" if tp is not None else "• حد سود مشخص کن",
+            f"• R:R حداقل ۱:{rr:.1f} باشد" if rr else "• نسبت سود به ضرر را بسنج",
+            "• حجم را با ریسک ثابت حساب کن (مثلاً ۱٪ سرمایه)",
+            "• بعد از ورود دستی: <code>/confirm</code> فقط برای ژورنال",
+            "❌ <b>نبایدها</b>",
+            "• ربات سفارش خودکار نمی‌زند — خودت تصمیم بگیر",
+            "• بدون SL وارد نشو",
+            "• با اهرم بیش از حد بازی نکن",
+            "• اگر سشن ضعیف است یا اخبار سنگین است، صبر کن",
+            "",
+            "👉 <b>همین الان:</b> اگر همه چک‌لیست اوکی است، ورود دستی روی XT.com؛ وگرنه صبر",
+        ]
+    else:
+        lines += [
+            "🟡 <b>وضعیت:</b> فعلاً ورود توصیه نمی‌شود",
+            "✅ <b>بایدها</b>",
+            "• صبر کن تا امتیاز و هم‌راستایی‌ها کامل شود",
+            "• با <code>/predict</code> یا <code>/scalp</code> دوباره چک کن",
+            "• Pre-Alert را جدی بگیر ولی هنوز وارد نشو",
+            "❌ <b>نبایدها</b>",
+            "• سیگنال نصفه یا خلاف بایاس بالاتر را دنبال نکن",
+            "• FOMO نکن و وسط رنج بی‌دلیل وارد نشو",
+            "• چند پوزیشن همزمان بدون برنامه باز نکن",
+            "",
+            "👉 <b>همین الان:</b> هیچ سفارشی ثبت نکن — فقط رصد",
+        ]
+
+    # نکات کوتاه از ریسک/دلیل
+    if risks:
+        lines.append("")
+        lines.append("⚠️ <b>هشدارهای مهم</b>")
+        for r in unique_lines(risks, 4):
+            lines.append(f"• {esc(r)}")
+    if reasons and is_strong:
+        lines.append("")
+        lines.append("📌 <b>چرا این سیگنال؟</b>")
+        for r in unique_lines(reasons, 4):
+            lines.append(f"• {esc(r)}")
+
+    lines += [
+        "",
+        "💡 <b>یادآوری</b>",
+        "• ربات دستیار است، نه جایگزین تصمیم تو",
+        "• فقط با پول اضافی که از دست دادنش زندگی‌ات را به هم نمی‌زند ترید کن",
+        "• ژورنال بگیر: <code>/confirm</code> و <code>/performance</code>",
+        "",
+        DISCLAIMER,
+    ]
+    return "\n".join(lines)
+
+
 # -------------------- سشن بازار (UTC) --------------------
 
 def get_market_session(now=None):
@@ -5037,6 +5144,30 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 msg += "\n(Pre-Alert ارسال شد)"
             await update.message.reply_text(f"{msg}\n{DISCLAIMER}", parse_mode="HTML")
 
+        # جمع‌بندی مبتدی — همیشه یک پیام جدا
+        try:
+            beginner_msg = build_beginner_action_card(
+                symbol=symbol,
+                signal=signal,
+                direction=direction,
+                is_strong=bool(is_strong and direction),
+                score=score,
+                min_score=min_score_now,
+                entry=entry,
+                sl=sl,
+                tp=tp,
+                rr=rr if is_strong else None,
+                higher_bias=higher,
+                session=session,
+                open_pos=bool(open_pos),
+                risks=risks,
+                reasons=reasons,
+                mode="swing",
+            )
+            await update.message.reply_text(beginner_msg, parse_mode="HTML")
+        except Exception as e:
+            print("Beginner card error:", e)
+
         await status.delete()
     except Exception as e:
         await status.edit_text(f"❌ {esc(str(e)[:120])}")
@@ -5583,6 +5714,29 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
             await msg.reply_text("ℹ️ پوزیشن باز داری — فقط تحلیل اسکالپ.")
         else:
             await msg.reply_text(f"⏸ ورود اسکالپ پیشنهادی نیست.\n{DISCLAIMER}", parse_mode="HTML")
+
+        try:
+            beginner_msg = build_beginner_action_card(
+                symbol=symbol,
+                signal=signal,
+                direction=direction,
+                is_strong=bool(is_strong and direction),
+                score=score,
+                min_score=min_score_now,
+                entry=entry,
+                sl=sl,
+                tp=tp,
+                rr=rr if is_strong else None,
+                higher_bias=primary_bias,
+                session=session,
+                open_pos=bool(open_pos),
+                risks=risks,
+                reasons=reasons,
+                mode="scalp",
+            )
+            await msg.reply_text(beginner_msg, parse_mode="HTML")
+        except Exception as e:
+            print("Beginner scalp card error:", e)
 
         try:
             await status.delete()
