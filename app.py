@@ -1345,6 +1345,12 @@ def monitor_positions(bot: Bot):
                 quick_default_signal_scan(bot, alerts)
             except Exception as e:
                 print("Default scan:", e)
+
+            # استراتژی سشن لندن/نیویورک — فقط ادمین، بدون فرمان
+            try:
+                admin_session_strategy_scan(bot)
+            except Exception as e:
+                print("Session strategy:", e)
         except Exception as e:
             print("Monitor loop:", e)
         time.sleep(MONITOR_INTERVAL)
@@ -1353,6 +1359,14 @@ def monitor_positions(bot: Bot):
 # فاصله اسکن خودکار پیش‌فرض‌ها (ثانیه)
 DEFAULT_SCAN_INTERVAL = 600  # ۱۰ دقیقه
 _last_default_scan = 0.0
+
+# سشن‌ها و هشدار ادمین (فقط ADMIN — بدون فرمان)
+SESSION_LEVELS_FILE = "session_levels.json"
+SESSION_SCAN_INTERVAL = 180  # ۳ دقیقه در سشن NY
+_last_session_scan = 0.0
+# لندن: ۰۷–۱۶ UTC | نیویورک: ۱۳–۲۲ UTC
+# ۸:۳۰ صبح ایران (IRST=UTC+3:30) → ۰۵:۰۰ UTC
+IRAN_MARKER_UTC_HOUR = 5
 
 
 def list_active_subscriber_uids():
@@ -1366,6 +1380,293 @@ def list_active_subscriber_uids():
         except Exception:
             continue
     return list(uids)
+
+
+def _session_day_key(dt_utc):
+    return dt_utc.strftime("%Y-%m-%d")
+
+
+def _parse_kline_times(df):
+    """ستون open_time میلی‌ثانیه → datetime UTC."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    ot = out["open_time"]
+    # ممکن است int یا قبلاً تبدیل شده باشد
+    if not pd.api.types.is_datetime64_any_dtype(ot):
+        out["_dt"] = pd.to_datetime(ot, unit="ms", utc=True)
+    else:
+        out["_dt"] = pd.to_datetime(ot, utc=True)
+    out["_hour"] = out["_dt"].dt.hour
+    out["_date"] = out["_dt"].dt.strftime("%Y-%m-%d")
+    return out
+
+
+def compute_session_hl(df_1h, date_str, start_h, end_h):
+    """
+    سقف/کف یک سشن در تاریخ UTC مشخص.
+    start_h شامل، end_h غیرشامل (مثلاً لندن ۷ تا ۱۶).
+    """
+    if df_1h is None or len(df_1h) < 5:
+        return None
+    d = _parse_kline_times(df_1h)
+    mask = (d["_date"] == date_str) & (d["_hour"] >= start_h) & (d["_hour"] < end_h)
+    sub = d.loc[mask]
+    if sub.empty:
+        return None
+    return {
+        "high": float(sub["high"].max()),
+        "low": float(sub["low"].min()),
+        "date": date_str,
+        "start_h": start_h,
+        "end_h": end_h,
+        "bars": int(len(sub)),
+    }
+
+
+def compute_iran_marker_level(df_1h, date_str):
+    """
+    کندل ساعت ۰۵:۰۰ UTC (= ۰۸:۳۰ ایران IRST).
+    سطح = mid(high,low) + ذخیره high/low همان کندل.
+    """
+    if df_1h is None or len(df_1h) < 3:
+        return None
+    d = _parse_kline_times(df_1h)
+    mask = (d["_date"] == date_str) & (d["_hour"] == IRAN_MARKER_UTC_HOUR)
+    sub = d.loc[mask]
+    if sub.empty:
+        return None
+    row = sub.iloc[-1]
+    h, l, c = float(row["high"]), float(row["low"]), float(row["close"])
+    return {
+        "date": date_str,
+        "high": h,
+        "low": l,
+        "close": c,
+        "mid": (h + l) / 2.0,
+        "level": c,  # خط اصلی روی کلوز همان کندل
+    }
+
+
+def load_session_state():
+    return load_json(SESSION_LEVELS_FILE) or {}
+
+
+def save_session_state(data):
+    save_json(SESSION_LEVELS_FILE, data)
+
+
+def refresh_symbol_session_levels(symbol):
+    """به‌روزرسانی سطوح لندن / نیویورک / مارکر ایران برای یک جفت."""
+    raw = fetch_klines(symbol, "1h", limit=96)
+    if raw is None or len(raw) < 24:
+        return None
+    df = closed_klines(raw)
+    if df is None or len(df) < 20:
+        return None
+    now = datetime.now(timezone.utc)
+    today = _session_day_key(now)
+    yday = _session_day_key(now - timedelta(days=1))
+
+    # لندن کامل دیروز همیشه؛ اگر امروز بعد از ۱۶ UTC هستیم لندن امروز هم
+    london = compute_session_hl(df, yday, 7, 16)
+    if now.hour >= 16:
+        london_today = compute_session_hl(df, today, 7, 16)
+        if london_today and london_today.get("bars", 0) >= 4:
+            london = london_today
+
+    # نیویورک دیروز (کامل)
+    ny_prev = compute_session_hl(df, yday, 13, 22)
+
+    # مارکر ۸:۳۰ ایران — امروز اگر کندل بسته شده، وگرنه دیروز
+    marker = compute_iran_marker_level(df, today)
+    if marker is None or now.hour < IRAN_MARKER_UTC_HOUR:
+        marker = compute_iran_marker_level(df, yday)
+
+    price = float(df["close"].iloc[-1])
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    return {
+        "symbol": symbol,
+        "price": price,
+        "atr": atr,
+        "london": london,
+        "ny_prev": ny_prev,
+        "marker": marker,
+        "updated": now.isoformat(),
+    }
+
+
+def _touch_reverse_signal(price, atr, level, side_preference=None):
+    """
+    لمس سطح + آمادگی ریورس.
+    side_preference: 'fade_high' → شورت بعد از لمس سقف | 'fade_low' → لانگ بعد از لمس کف
+    """
+    if level is None or atr is None or atr <= 0 or price is None:
+        return None
+    band = max(atr * 0.12, abs(level) * 0.0008)
+    dist = price - level
+    if abs(dist) > band * 2.5:
+        return None  # هنوز نرسیده یا خیلی دور
+    # نزدیک سقف → ریورس شورت
+    if dist >= -band * 0.3 and dist <= band * 1.2:
+        if side_preference in (None, "fade_high"):
+            return {
+                "direction": "SHORT",
+                "entry": price,
+                "level": level,
+                "sl": level + atr * 0.9,
+                "tp": price - atr * 1.6,
+                "tag": "لمس سقف سشن → ریورس",
+            }
+    # نزدیک کف → ریورس لانگ
+    if dist <= band * 0.3 and dist >= -band * 1.2:
+        if side_preference in (None, "fade_low"):
+            return {
+                "direction": "LONG",
+                "entry": price,
+                "level": level,
+                "sl": level - atr * 0.9,
+                "tp": price + atr * 1.6,
+                "tag": "لمس کف سشن → ریورس",
+            }
+    return None
+
+
+def admin_session_strategy_scan(bot: Bot):
+    """
+    فقط ADMIN_IDS:
+    - صبح: ارسال سطوح لندن / نیویورک دیروز / خط ۸:۳۰ ایران
+    - در سشن نیویورک: هشدار لمس + ریورس (بدون ورود خودکار)
+    """
+    global _last_session_scan
+    if not ADMIN_IDS:
+        return
+    now_ts = time.time()
+    if now_ts - _last_session_scan < SESSION_SCAN_INTERVAL:
+        return
+    _last_session_scan = now_ts
+
+    now = datetime.now(timezone.utc)
+    state = load_session_state()
+    # نماد اصلی استراتژی سشن: BTC (+ بقیه پیش‌فرض سبک)
+    symbols = list(DEFAULT_SYMBOLS)
+
+    for symbol in symbols:
+        try:
+            levels = refresh_symbol_session_levels(symbol)
+            if not levels:
+                continue
+            key = symbol
+            prev = state.get(key) or {}
+            merged = dict(prev)
+            merged.update({
+                "london": levels.get("london"),
+                "ny_prev": levels.get("ny_prev"),
+                "marker": levels.get("marker"),
+                "updated": levels.get("updated"),
+            })
+            state[key] = merged
+
+            # --- پیام صبحگاهی ادمین (یک‌بار در روز پس از ۰۵ UTC ≈ ۸:۳۰ ایران) ---
+            morning_key = f"morning_{_session_day_key(now)}"
+            if IRAN_MARKER_UTC_HOUR <= now.hour < 8 and not merged.get(morning_key):
+                lines = [
+                    f"🌅 <b>سطوح سشن | {esc(symbol)}</b>",
+                    f"ساعت ایران ≈ ۰۸:۳۰+ | UTC {now.hour:02d}:{now.minute:02d}",
+                    f"قیمت: <code>{pfmt(levels['price'])}</code>",
+                    "",
+                ]
+                lon = levels.get("london")
+                if lon:
+                    lines.append(
+                        f"🇬🇧 <b>لندن</b> ({esc(lon.get('date'))})\n"
+                        f"سقف <code>{pfmt(lon['high'])}</code> | کف <code>{pfmt(lon['low'])}</code>"
+                    )
+                ny = levels.get("ny_prev")
+                if ny:
+                    lines.append(
+                        f"🇺🇸 <b>نیویورک دیروز</b> ({esc(ny.get('date'))})\n"
+                        f"سقف <code>{pfmt(ny['high'])}</code> | کف <code>{pfmt(ny['low'])}</code>"
+                    )
+                mk = levels.get("marker")
+                if mk:
+                    lines.append(
+                        f"⏰ <b>خط ۰۸:۳۰ ایران</b> ({esc(mk.get('date'))})\n"
+                        f"سطح <code>{pfmt(mk['level'])}</code> "
+                        f"(H <code>{pfmt(mk['high'])}</code> / L <code>{pfmt(mk['low'])}</code>)"
+                    )
+                lines += [
+                    "",
+                    "📌 در سشن نیویورک: لمس این خطوط → آماده‌باش ریورس (نه ورود خودکار).",
+                    "مدل آماری سشن است؛ احتمال برد ثابت/تضمینی نیست.",
+                ]
+                for admin_id in ADMIN_IDS:
+                    safe_send_message(bot, admin_id, "\n".join(lines), important=True)
+                state[key][morning_key] = True
+                merged[morning_key] = True
+
+            # --- فقط در پنجره نیویورک: تشخیص لمس و سیگنال ریورس ---
+            if not (13 <= now.hour < 22):
+                continue
+
+            price, atr = levels["price"], levels["atr"]
+            candidates = []
+            lon = levels.get("london")
+            if lon:
+                s = _touch_reverse_signal(price, atr, lon["high"], "fade_high")
+                if s:
+                    s["source"] = "لندن سقف"
+                    candidates.append(s)
+                s = _touch_reverse_signal(price, atr, lon["low"], "fade_low")
+                if s:
+                    s["source"] = "لندن کف"
+                    candidates.append(s)
+            ny = levels.get("ny_prev")
+            if ny:
+                s = _touch_reverse_signal(price, atr, ny["high"], "fade_high")
+                if s:
+                    s["source"] = "NY دیروز سقف"
+                    candidates.append(s)
+                s = _touch_reverse_signal(price, atr, ny["low"], "fade_low")
+                if s:
+                    s["source"] = "NY دیروز کف"
+                    candidates.append(s)
+            mk = levels.get("marker")
+            if mk:
+                s = _touch_reverse_signal(price, atr, mk["level"], None)
+                if s:
+                    s["source"] = "خط ۰۸:۳۰ ایران"
+                    candidates.append(s)
+
+            for sig in candidates:
+                sig_id = f"sess_{_session_day_key(now)}_{sig['source']}_{sig['direction']}"
+                if merged.get(sig_id) or state[key].get(sig_id):
+                    continue
+                rr = abs(sig["tp"] - sig["entry"]) / max(abs(sig["entry"] - sig["sl"]), 1e-12)
+                if rr < 1.2:
+                    continue
+                msg = (
+                    f"🎯 <b>سیگنال سشن (فقط ادمین)</b>\n"
+                    f"<code>{esc(symbol)}</code> | {esc(sig['source'])}\n"
+                    f"{'🟢 LONG' if sig['direction'] == 'LONG' else '🔴 SHORT'} — ریورس از خط سشن\n"
+                    f"ورود ≈ <code>{pfmt(sig['entry'])}</code>\n"
+                    f"SL <code>{pfmt(sig['sl'])}</code> | TP <code>{pfmt(sig['tp'])}</code>\n"
+                    f"سطح مبنا <code>{pfmt(sig['level'])}</code> | R:R ≈ 1:{rr:.1f}\n"
+                    f"سشن UTC {now.hour:02d}:{now.minute:02d}\n\n"
+                    f"⛔ ورود خودکار نیست. اول روی چارت تأیید کن.\n"
+                    f"<code>/predict {esc(symbol)}</code> برای تحلیل کامل\n"
+                    f"این مدل آماری سشن است؛ درصد برد ثابت نیست."
+                )
+                for admin_id in ADMIN_IDS:
+                    safe_send_message(bot, admin_id, msg, important=True)
+                state[key][sig_id] = datetime.now(timezone.utc).isoformat()
+                merged[sig_id] = state[key][sig_id]
+
+            time.sleep(0.4)
+        except Exception as e:
+            print(f"session levels {symbol}:", e)
+
+    save_session_state(state)
 
 
 def ensure_default_watchlist(uid):
