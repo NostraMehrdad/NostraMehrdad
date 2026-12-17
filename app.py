@@ -1362,11 +1362,16 @@ _last_default_scan = 0.0
 
 # سشن‌ها و هشدار ادمین (فقط ADMIN — بدون فرمان)
 SESSION_LEVELS_FILE = "session_levels.json"
-SESSION_SCAN_INTERVAL = 180  # ۳ دقیقه در سشن NY
+SESSION_SCAN_INTERVAL = 90  # اسکن سریع‌تر برای از دست ندادن صبح
 _last_session_scan = 0.0
 # لندن: ۰۷–۱۶ UTC | نیویورک: ۱۳–۲۲ UTC
 # ۸:۳۰ صبح ایران (IRST=UTC+3:30) → ۰۵:۰۰ UTC
 IRAN_MARKER_UTC_HOUR = 5
+# اگر ADMIN_IDS خالی باشد از ADMIN_ID تکی هم خوانده می‌شود
+if not ADMIN_IDS:
+    _one = os.environ.get("ADMIN_ID", "").strip()
+    if _one.isdigit():
+        ADMIN_IDS = [int(_one)]
 
 
 def list_active_subscriber_uids():
@@ -1458,33 +1463,43 @@ def save_session_state(data):
 
 def refresh_symbol_session_levels(symbol):
     """به‌روزرسانی سطوح لندن / نیویورک / مارکر ایران برای یک جفت."""
-    raw = fetch_klines(symbol, "1h", limit=96)
+    raw = fetch_klines(symbol, "1h", limit=120)
     if raw is None or len(raw) < 24:
+        print(f"session levels fetch fail: {symbol}")
         return None
+    # برای سشن‌های کامل‌شده از کل داده استفاده می‌کنیم؛ قیمت از آخرین کندل بسته‌شده
+    df_all = raw.copy()
     df = closed_klines(raw)
     if df is None or len(df) < 20:
-        return None
+        df = df_all
     now = datetime.now(timezone.utc)
     today = _session_day_key(now)
     yday = _session_day_key(now - timedelta(days=1))
 
-    # لندن کامل دیروز همیشه؛ اگر امروز بعد از ۱۶ UTC هستیم لندن امروز هم
-    london = compute_session_hl(df, yday, 7, 16)
+    london = compute_session_hl(df_all, yday, 7, 16)
     if now.hour >= 16:
-        london_today = compute_session_hl(df, today, 7, 16)
+        london_today = compute_session_hl(df_all, today, 7, 16)
         if london_today and london_today.get("bars", 0) >= 4:
             london = london_today
+    # اگر دیروز خالی بود (داده ناقص) از ۲ روز قبل
+    if london is None:
+        d2 = _session_day_key(now - timedelta(days=2))
+        london = compute_session_hl(df_all, d2, 7, 16)
 
-    # نیویورک دیروز (کامل)
-    ny_prev = compute_session_hl(df, yday, 13, 22)
+    ny_prev = compute_session_hl(df_all, yday, 13, 22)
+    if ny_prev is None:
+        d2 = _session_day_key(now - timedelta(days=2))
+        ny_prev = compute_session_hl(df_all, d2, 13, 22)
 
-    # مارکر ۸:۳۰ ایران — امروز اگر کندل بسته شده، وگرنه دیروز
-    marker = compute_iran_marker_level(df, today)
-    if marker is None or now.hour < IRAN_MARKER_UTC_HOUR:
-        marker = compute_iran_marker_level(df, yday)
+    # مارکر ۸:۳۰ ایران: بعد از بسته شدن کندل ۰۵ UTC (یعنی از ساعت ۶ به بعد امروز)
+    marker = None
+    if now.hour > IRAN_MARKER_UTC_HOUR:
+        marker = compute_iran_marker_level(df_all, today)
+    if marker is None:
+        marker = compute_iran_marker_level(df_all, yday)
 
     price = float(df["close"].iloc[-1])
-    atr = float(calc_atr(df).iloc[-1] or 0)
+    atr = float(calc_atr(df).iloc[-1] or price * 0.01)
     return {
         "symbol": symbol,
         "price": price,
@@ -1494,6 +1509,47 @@ def refresh_symbol_session_levels(symbol):
         "marker": marker,
         "updated": now.isoformat(),
     }
+
+
+def format_session_levels_message(symbol, levels, now=None):
+    now = now or datetime.now(timezone.utc)
+    lines = [
+        f"🌅 <b>سطوح سشن | {esc(symbol)}</b>",
+        f"UTC {now.hour:02d}:{now.minute:02d} | ایران ≈ {(now.hour + 3) % 24:02d}:{(now.minute + 30) % 60:02d} (+۳:۳۰)",
+        f"قیمت: <code>{pfmt(levels.get('price'))}</code>",
+        "",
+    ]
+    lon = levels.get("london")
+    if lon:
+        lines.append(
+            f"🇬🇧 <b>لندن</b> ({esc(lon.get('date'))})\n"
+            f"سقف <code>{pfmt(lon['high'])}</code> | کف <code>{pfmt(lon['low'])}</code>"
+        )
+    else:
+        lines.append("🇬🇧 لندن: داده کافی نبود")
+    ny = levels.get("ny_prev")
+    if ny:
+        lines.append(
+            f"🇺🇸 <b>نیویورک قبلی</b> ({esc(ny.get('date'))})\n"
+            f"سقف <code>{pfmt(ny['high'])}</code> | کف <code>{pfmt(ny['low'])}</code>"
+        )
+    else:
+        lines.append("🇺🇸 نیویورک قبلی: داده کافی نبود")
+    mk = levels.get("marker")
+    if mk:
+        lines.append(
+            f"⏰ <b>خط ۰۸:۳۰ ایران</b> ({esc(mk.get('date'))})\n"
+            f"سطح <code>{pfmt(mk['level'])}</code> "
+            f"(H <code>{pfmt(mk['high'])}</code> / L <code>{pfmt(mk['low'])}</code>)"
+        )
+    else:
+        lines.append("⏰ خط ۰۸:۳۰ ایران: هنوز آماده نیست")
+    lines += [
+        "",
+        "📌 در سشن نیویورک (۱۳–۲۲ UTC): لمس خطوط → نوتیف ریورس برای ادمین.",
+        "⛔ ورود خودکار نیست. مدل آماری است نه تضمین برد.",
+    ]
+    return "\n".join(lines)
 
 
 def _touch_reverse_signal(price, atr, level, side_preference=None):
@@ -1532,26 +1588,73 @@ def _touch_reverse_signal(price, atr, level, side_preference=None):
     return None
 
 
-def admin_session_strategy_scan(bot: Bot):
+def admin_session_strategy_scan(bot: Bot, force_morning=False):
     """
     فقط ADMIN_IDS:
-    - صبح: ارسال سطوح لندن / نیویورک دیروز / خط ۸:۳۰ ایران
-    - در سشن نیویورک: هشدار لمس + ریورس (بدون ورود خودکار)
+    - صبح (یا جبران تا پایان روز اگر سرویس خواب بوده): سطوح سشن
+    - در سشن نیویورک: هشدار لمس + ریورس
     """
     global _last_session_scan
     if not ADMIN_IDS:
+        # فقط یک‌بار در لاگ هشدار بده
+        if not getattr(admin_session_strategy_scan, "_warned", False):
+            print("WARNING: ADMIN_IDS/ADMIN_ID خالی است — پیام سشن ارسال نمی‌شود")
+            admin_session_strategy_scan._warned = True
         return
     now_ts = time.time()
-    if now_ts - _last_session_scan < SESSION_SCAN_INTERVAL:
+    if not force_morning and (now_ts - _last_session_scan < SESSION_SCAN_INTERVAL):
         return
     _last_session_scan = now_ts
 
     now = datetime.now(timezone.utc)
     state = load_session_state()
-    # نماد اصلی استراتژی سشن: BTC (+ بقیه پیش‌فرض سبک)
-    symbols = list(DEFAULT_SYMBOLS)
+    day = _session_day_key(now)
+    morning_global = f"morning_all_{day}"
 
-    for symbol in symbols:
+    # پیام صبحگاهی: از ساعت ۵ UTC تا ۲۱ UTC اگر هنوز نرفته (جبران sleep رندر)
+    should_morning = force_morning or (
+        now.hour >= IRAN_MARKER_UTC_HOUR and now.hour < 21 and not state.get(morning_global)
+    )
+
+    # صبح: فقط BTC تا اسپم نشود؛ بقیه در لمس NY
+    morning_symbols = ["BTCUSDT"] if "BTCUSDT" in DEFAULT_SYMBOLS else DEFAULT_SYMBOLS[:1]
+    scan_symbols = list(DEFAULT_SYMBOLS)
+
+    if should_morning:
+        for symbol in morning_symbols:
+            try:
+                levels = refresh_symbol_session_levels(symbol)
+                if not levels:
+                    for admin_id in ADMIN_IDS:
+                        safe_send_message(
+                            bot, admin_id,
+                            f"⚠️ سطوح سشن: دریافت داده <code>{esc(symbol)}</code> ناموفق بود. چند دقیقه بعد دوباره تلاش می‌شود.",
+                            important=True,
+                        )
+                    continue
+                msg = format_session_levels_message(symbol, levels, now)
+                for admin_id in ADMIN_IDS:
+                    safe_send_message(bot, admin_id, msg, important=True)
+                prev = state.get(symbol) or {}
+                prev.update({
+                    "london": levels.get("london"),
+                    "ny_prev": levels.get("ny_prev"),
+                    "marker": levels.get("marker"),
+                    "updated": levels.get("updated"),
+                    f"morning_{day}": True,
+                })
+                state[symbol] = prev
+                state[morning_global] = datetime.now(timezone.utc).isoformat()
+                print(f"Session morning sent for {symbol} to {ADMIN_IDS}")
+            except Exception as e:
+                print(f"session morning {symbol}:", e)
+        save_session_state(state)
+
+    # لمس در سشن نیویورک
+    if not (13 <= now.hour < 22) and not force_morning:
+        return
+
+    for symbol in scan_symbols:
         try:
             levels = refresh_symbol_session_levels(symbol)
             if not levels:
@@ -1567,45 +1670,6 @@ def admin_session_strategy_scan(bot: Bot):
             })
             state[key] = merged
 
-            # --- پیام صبحگاهی ادمین (یک‌بار در روز پس از ۰۵ UTC ≈ ۸:۳۰ ایران) ---
-            morning_key = f"morning_{_session_day_key(now)}"
-            if IRAN_MARKER_UTC_HOUR <= now.hour < 8 and not merged.get(morning_key):
-                lines = [
-                    f"🌅 <b>سطوح سشن | {esc(symbol)}</b>",
-                    f"ساعت ایران ≈ ۰۸:۳۰+ | UTC {now.hour:02d}:{now.minute:02d}",
-                    f"قیمت: <code>{pfmt(levels['price'])}</code>",
-                    "",
-                ]
-                lon = levels.get("london")
-                if lon:
-                    lines.append(
-                        f"🇬🇧 <b>لندن</b> ({esc(lon.get('date'))})\n"
-                        f"سقف <code>{pfmt(lon['high'])}</code> | کف <code>{pfmt(lon['low'])}</code>"
-                    )
-                ny = levels.get("ny_prev")
-                if ny:
-                    lines.append(
-                        f"🇺🇸 <b>نیویورک دیروز</b> ({esc(ny.get('date'))})\n"
-                        f"سقف <code>{pfmt(ny['high'])}</code> | کف <code>{pfmt(ny['low'])}</code>"
-                    )
-                mk = levels.get("marker")
-                if mk:
-                    lines.append(
-                        f"⏰ <b>خط ۰۸:۳۰ ایران</b> ({esc(mk.get('date'))})\n"
-                        f"سطح <code>{pfmt(mk['level'])}</code> "
-                        f"(H <code>{pfmt(mk['high'])}</code> / L <code>{pfmt(mk['low'])}</code>)"
-                    )
-                lines += [
-                    "",
-                    "📌 در سشن نیویورک: لمس این خطوط → آماده‌باش ریورس (نه ورود خودکار).",
-                    "مدل آماری سشن است؛ احتمال برد ثابت/تضمینی نیست.",
-                ]
-                for admin_id in ADMIN_IDS:
-                    safe_send_message(bot, admin_id, "\n".join(lines), important=True)
-                state[key][morning_key] = True
-                merged[morning_key] = True
-
-            # --- فقط در پنجره نیویورک: تشخیص لمس و سیگنال ریورس ---
             if not (13 <= now.hour < 22):
                 continue
 
@@ -1639,8 +1703,8 @@ def admin_session_strategy_scan(bot: Bot):
                     candidates.append(s)
 
             for sig in candidates:
-                sig_id = f"sess_{_session_day_key(now)}_{sig['source']}_{sig['direction']}"
-                if merged.get(sig_id) or state[key].get(sig_id):
+                sig_id = f"sess_{day}_{sig['source']}_{sig['direction']}"
+                if merged.get(sig_id):
                     continue
                 rr = abs(sig["tp"] - sig["entry"]) / max(abs(sig["entry"] - sig["sl"]), 1e-12)
                 if rr < 1.2:
@@ -1655,12 +1719,11 @@ def admin_session_strategy_scan(bot: Bot):
                     f"سشن UTC {now.hour:02d}:{now.minute:02d}\n\n"
                     f"⛔ ورود خودکار نیست. اول روی چارت تأیید کن.\n"
                     f"<code>/predict {esc(symbol)}</code> برای تحلیل کامل\n"
-                    f"این مدل آماری سشن است؛ درصد برد ثابت نیست."
+                    f"مدل آماری سشن است؛ درصد برد ثابت نیست."
                 )
                 for admin_id in ADMIN_IDS:
                     safe_send_message(bot, admin_id, msg, important=True)
                 state[key][sig_id] = datetime.now(timezone.utc).isoformat()
-                merged[sig_id] = state[key][sig_id]
 
             time.sleep(0.4)
         except Exception as e:
@@ -4449,6 +4512,40 @@ async def tools(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML", disable_web_page_preview=True,
     )
 
+
+async def sessions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ارسال فوری سطوح سشن — فقط ادمین (تست / جبران پیام صبح)."""
+    if not is_private(update):
+        return
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        await update.message.reply_text("❌ فقط ادمین.")
+        return
+    if not ADMIN_IDS:
+        await update.message.reply_text(
+            "⚠️ <code>ADMIN_IDS</code> یا <code>ADMIN_ID</code> در Environment رندر تنظیم نشده.",
+            parse_mode="HTML",
+        )
+        return
+    status = await update.message.reply_text("⏳ در حال محاسبه سطوح سشن…")
+    try:
+        symbol = "BTCUSDT"
+        args = context.args or []
+        if args:
+            symbol = args[0].upper().replace("/", "").replace("-", "")
+            if not symbol.endswith("USDT"):
+                symbol += "USDT"
+        levels = refresh_symbol_session_levels(symbol)
+        if not levels:
+            await status.edit_text("❌ دریافت کندل ناموفق. چند دقیقه بعد دوباره /sessions")
+            return
+        msg = format_session_levels_message(symbol, levels)
+        await status.edit_text(msg, parse_mode="HTML")
+        # ریست فلگ صبح تا اگر لازم بود دوباره اتومات برود — نه؛ فقط نمایش دستی
+    except Exception as e:
+        await status.edit_text(f"❌ {esc(str(e)[:150])}")
+
+
 async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_private(update):
         return
@@ -6257,6 +6354,7 @@ def main():
     threading.Thread(target=monitor_positions, args=(bot_for_monitor,), daemon=True).start()
     for cmd, handler in [
         ("start", start), ("buy", buy), ("status", status_cmd), ("tools", tools), ("news", news_command),
+        ("sessions", sessions_cmd),
         ("onchain", onchain_command), ("predict", predict_command), ("nds", nds_command), ("market", market_command),
         ("scalp", scalp_command), ("short", scalp_command),
         ("alert", alert_cmd), ("alerts", alerts_cmd), ("removealert", removealert_cmd),
@@ -6269,7 +6367,9 @@ def main():
     application.add_handler(CallbackQueryHandler(symbol_callback, pattern=r"^(predict|nds):"))
     application.add_handler(CallbackQueryHandler(scalp_callback, pattern=r"^scalp_(sym|tf):"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, scalp_text_handler))
-    print("Kronos Stable | SCALP 5/15/30 + MonteCarlo text + HTF map | no auto-entry")
+    print(f"Kronos Stable | ADMIN_IDS={ADMIN_IDS} | session levels auto | no auto-entry")
+    if not ADMIN_IDS:
+        print("WARNING: Set ADMIN_IDS or ADMIN_ID in Render Environment for session alerts")
     application.run_polling()
 
 if __name__ == "__main__":
