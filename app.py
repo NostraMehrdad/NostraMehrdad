@@ -1073,10 +1073,19 @@ def format_onchain_html(oc):
 def monitor_positions(bot: Bot):
     # آخرین قیمت واچ‌لیست برای تشخیص حرکت ناگهانی
     wl_last = {}
+    _boot_morning_tried = False
     while True:
         try:
             # صف پیام‌های ناموفق (وقتی تلگرام/دستگاه بسته بوده)
             flush_notify_retries(bot)
+
+            # بلافاصله بعد از بالا آمدن سرویس: یک‌بار تلاش برای پیام صبح ادمین
+            if not _boot_morning_tried and ADMIN_IDS:
+                _boot_morning_tried = True
+                try:
+                    admin_session_strategy_scan(bot, force_morning=True)
+                except Exception as e:
+                    print("Boot morning session:", e)
 
             positions = load_json(POSITION_FILE)
             alerts = load_json(ALERT_STATE_FILE)
@@ -1362,7 +1371,7 @@ _last_default_scan = 0.0
 
 # سشن‌ها و هشدار ادمین (فقط ADMIN — بدون فرمان)
 SESSION_LEVELS_FILE = "session_levels.json"
-SESSION_SCAN_INTERVAL = 90  # اسکن سریع‌تر برای از دست ندادن صبح
+SESSION_SCAN_INTERVAL = 60  # اسکن مکرر برای نوتیف صبح ۲۴/۷ وقتی سرویس بیدار است
 _last_session_scan = 0.0
 # لندن: ۰۷–۱۶ UTC | نیویورک: ۱۳–۲۲ UTC
 # ۸:۳۰ صبح ایران (IRST=UTC+3:30) → ۰۵:۰۰ UTC
@@ -1918,12 +1927,21 @@ def add_indicators(df):
     df["sma20"] = df["close"].rolling(20).mean()
     df["sma50"] = df["close"].rolling(50).mean()
     df["sma200"] = df["close"].rolling(200).mean()
+    # اسکالپ + سوئینگ EMA
+    df["ema5"] = df["close"].ewm(span=5, adjust=False).mean()
+    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
+    df["ema13"] = df["close"].ewm(span=13, adjust=False).mean()
     df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
     df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+    df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
     df["bb_mid"] = df["close"].rolling(20).mean()
     df["bb_std"] = df["close"].rolling(20).std()
     df["bb_upper"] = df["bb_mid"] + 2 * df["bb_std"]
     df["bb_lower"] = df["bb_mid"] - 2 * df["bb_std"]
+    # VWAP تقریبی روی پنجره اخیر (session-style)
+    tp = (df["high"] + df["low"] + df["close"]) / 3.0
+    vol = df["volume"].replace(0, np.nan)
+    df["vwap"] = (tp * vol).rolling(48, min_periods=10).sum() / vol.rolling(48, min_periods=10).sum()
     df["tenkan"] = (df["high"].rolling(9).max() + df["low"].rolling(9).min()) / 2
     df["kijun"] = (df["high"].rolling(26).max() + df["low"].rolling(26).min()) / 2
     df["senkou_a"] = ((df["tenkan"] + df["kijun"]) / 2).shift(26)
@@ -1935,6 +1953,89 @@ def add_indicators(df):
     df["atr_upper"] = df["close"] + atr
     df["atr_lower"] = df["close"] - atr
     return df
+
+
+def scalp_indicator_confluence(df):
+    """
+    هم‌راستایی اسکالپ از روی عکس‌های آموزشی:
+    EMA5/9 کراس، VWAP، باند بولینگر، فشار قیمت+حجم.
+    """
+    out = {"ok": False, "bias": "خنثی", "score_delta": 0, "notes": []}
+    if df is None or len(df) < 25:
+        return out
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+    price = float(last["close"])
+    notes = []
+    delta = 0
+    bias_votes = []
+
+    # 5/9 EMA crossover
+    if "ema5" in df.columns and "ema9" in df.columns:
+        e5, e9 = float(last["ema5"]), float(last["ema9"])
+        p5, p9 = float(prev["ema5"]), float(prev["ema9"])
+        if p5 <= p9 and e5 > e9:
+            notes.append("کراس EMA5 بالای EMA9 → مومنتوم کوتاه صعودی")
+            delta += 5
+            bias_votes.append("صعودی")
+        elif p5 >= p9 and e5 < e9:
+            notes.append("کراس EMA5 زیر EMA9 → مومنتوم کوتاه نزولی")
+            delta += 5
+            bias_votes.append("نزولی")
+        elif e5 > e9:
+            notes.append(f"EMA5>EMA9 ({pfmt(e5)}/{pfmt(e9)})")
+            bias_votes.append("صعودی")
+            delta += 1
+        elif e5 < e9:
+            notes.append(f"EMA5<EMA9 ({pfmt(e5)}/{pfmt(e9)})")
+            bias_votes.append("نزولی")
+            delta += 1
+
+    # VWAP
+    if "vwap" in df.columns and pd.notna(last.get("vwap")):
+        vwap = float(last["vwap"])
+        if price > vwap * 1.0005:
+            notes.append(f"قیمت بالای VWAP ({pfmt(vwap)})")
+            bias_votes.append("صعودی")
+            delta += 2
+        elif price < vwap * 0.9995:
+            notes.append(f"قیمت زیر VWAP ({pfmt(vwap)})")
+            bias_votes.append("نزولی")
+            delta += 2
+
+    # Bollinger touch
+    if "bb_upper" in df.columns and "bb_lower" in df.columns:
+        bu, bl = float(last["bb_upper"]), float(last["bb_lower"])
+        if price >= bu * 0.998:
+            notes.append(f"نزدیک باند بالای بولینگر ({pfmt(bu)}) — احتیاط شورت/خروج لانگ")
+            bias_votes.append("نزولی")
+            delta += 2
+        elif price <= bl * 1.002:
+            notes.append(f"نزدیک باند پایین بولینگر ({pfmt(bl)}) — احتیاط لانگ/خروج شورت")
+            bias_votes.append("صعودی")
+            delta += 2
+
+    # Price down + volume up (فشار فروش)
+    try:
+        closes = df["close"].tail(8)
+        vols = df["volume"].tail(8)
+        if float(closes.iloc[-1]) < float(closes.iloc[0]) and float(vols.iloc[-1]) > float(vols.mean()) * 1.25:
+            notes.append("قیمت↓ + حجم↑ → فشار فروش قوی‌تر")
+            bias_votes.append("نزولی")
+            delta += 3
+        elif float(closes.iloc[-1]) > float(closes.iloc[0]) and float(vols.iloc[-1]) > float(vols.mean()) * 1.25:
+            notes.append("قیمت↑ + حجم↑ → مشارکت صعودی")
+            bias_votes.append("صعودی")
+            delta += 2
+    except Exception:
+        pass
+
+    # جمع‌بندی بایاس
+    up = bias_votes.count("صعودی")
+    dn = bias_votes.count("نزولی")
+    bias = "صعودی" if up > dn else ("نزولی" if dn > up else "خنثی")
+    out.update({"ok": True, "bias": bias, "score_delta": min(12, delta), "notes": notes[:6]})
+    return out
 
 def calc_fib(df, lookback=100):
     h = df["high"].tail(lookback).max()
@@ -4464,11 +4565,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "⛔ <b>ورود خودکار هرگز انجام نمی‌شود.</b>\n"
         "• سوئینگ (روزها/هفته‌ها): <code>/predict</code> روی ۴H\n"
         "• اسکالپ (دقایق): <code>/scalp</code> روی ۵/۱۵/۳۰m\n"
+        "• سطوح سشن ادمین (صبح خودکار + دستی): <code>/sessions</code>\n"
         "• هشدار خودکار جفت‌های پیش‌فرض حتی با اپ بسته\n"
         "• ژورنال: <code>/confirm</code>\n\n"
         "📋 <b>دستورات اصلی</b>\n"
         "<code>/predict</code> — سوئینگ / تحلیل کامل + شورا + نمودار\n"
         "<code>/scalp</code> — اسکالپ کوتاه‌مدت (جفت + تایم‌فریم)\n"
+        "<code>/sessions</code> — سطوح لندن/NY/خط ۰۸:۳۰ ایران (ادمین)\n"
         "<code>/nds</code> — ساختار NDS\n"
         "<code>/councilstats</code> — آمار دقت شورا\n"
         "<code>/confirm</code> — ثبت ژورنال پوزیشن\n"
@@ -4481,7 +4584,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<code>/watch</code> <code>/unwatch</code> <code>/watchlist</code>\n"
         "<code>/alert</code> — هشدار قیمت\n"
         "<code>/status</code> <code>/buy</code> <code>/tools</code>\n\n"
-        "🔔 نوتیف حتی با بسته بودن اپ ارسال می‌شود.",
+        "🔔 نوتیف سشن برای ادمین هر روز صبح (و جبران تا شب) ارسال می‌شود.",
         parse_mode="HTML",
     )
 
@@ -5992,6 +6095,8 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         pa_trigger = detect_pa_trigger(df, lookback=8)
         rbr = detect_rbr_dbr_volume(df, lookback=45)
         ma_note = ma200_bias(df, signal_price)
+        scalp_ind = scalp_indicator_confluence(df)
+        cci_s = cci_signal(df, period=20)
 
         # امتیاز پایه + هم‌راستایی HTF
         multi_nds = {tf: geo}
@@ -6020,6 +6125,20 @@ async def _run_scalp(update: Update, uid: int, symbol: str, tf: str, from_callba
         if not htf_aligned:
             risks.append(f"عدم هم‌راستایی با {htf_cfg['label']}: LTF={geo.get('bias')} | HTF={primary_bias}")
             score = min(score, SCALP_MIN_SCORE - 1)
+
+        # اندیکاتورهای اسکالپ (EMA5/9 · VWAP · BB · حجم)
+        if scalp_ind and scalp_ind.get("ok"):
+            if scalp_ind.get("bias") == primary_bias and primary_bias in ("صعودی", "نزولی"):
+                score = min(100, score + int(scalp_ind.get("score_delta") or 0))
+            elif scalp_ind.get("bias") in ("صعودی", "نزولی") and primary_bias in ("صعودی", "نزولی") and scalp_ind.get("bias") != primary_bias:
+                score = max(0, score - 3)
+                risks.append(f"اندیکاتور اسکالپ خلاف HTF: {scalp_ind.get('bias')}")
+            for n in (scalp_ind.get("notes") or [])[:4]:
+                reasons.append(n)
+        if cci_s and cci_s.get("ok"):
+            if cci_s.get("bias") == primary_bias:
+                score = min(100, score + 2)
+            reasons.append(cci_s.get("note") or "CCI")
 
         # الگوهای شکست/ریتست + Wolfe + OB قوی
         if retest_pat and retest_pat.get("ok"):
