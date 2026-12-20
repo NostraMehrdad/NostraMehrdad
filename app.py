@@ -44,7 +44,22 @@ def run_web():
     app_web.run(host="0.0.0.0", port=port)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
-ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip().isdigit()]
+
+
+def load_admin_ids():
+    """خواندن پایدار ADMIN_IDS / ADMIN_ID از Environment (با فاصله و کوتیشن)."""
+    ids = []
+    for key in ("ADMIN_IDS", "ADMIN_ID"):
+        raw = os.environ.get(key, "") or ""
+        for part in raw.replace(";", ",").split(","):
+            part = part.strip().strip('"').strip("'")
+            if part.isdigit():
+                ids.append(int(part))
+    # یکتا با حفظ ترتیب
+    return list(dict.fromkeys(ids))
+
+
+ADMIN_IDS = load_admin_ids()
 COINGLASS_API_KEY = os.environ.get("COINGLASS_API_KEY", "").strip()
 
 USDT_WALLET = "TTrC39T9eHNwpGmUu5FKzMWyEHELAmFV5S"
@@ -673,24 +688,43 @@ def default_symbol_keyboard(prefix: str):
     return InlineKeyboardMarkup([row1, row2] if row2 else [row1])
 
 
+def _tg_api(method, payload=None, files=None, timeout=30):
+    """ارسال مستقیم به Bot API — پایدار در ترد مانیتور (بدون asyncio)."""
+    if not BOT_TOKEN:
+        return None
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    try:
+        if files:
+            r = requests.post(url, data=payload or {}, files=files, timeout=timeout)
+        else:
+            r = requests.post(url, json=payload or {}, timeout=timeout)
+        if r.status_code == 200:
+            data = r.json()
+            if data.get("ok"):
+                return data
+            print(f"tg api {method} not ok:", data)
+        else:
+            print(f"tg api {method} HTTP {r.status_code}:", r.text[:200])
+    except Exception as e:
+        print(f"tg api {method} err:", e)
+    return None
+
+
 def safe_send_message(bot: Bot, chat_id, text, parse_mode="HTML", important=False):
     """
-    ارسال با تلاش مجدد — برای وقتی تلگرام/دستگاه بسته است
-    پیام در صف سرور تلگرام می‌ماند و با باز شدن اپ می‌رسد.
+    ارسال با HTTP مستقیم + تلاش مجدد.
+    (PTB v20+ در ترد پس‌زمینه بدون await کار نمی‌کند — این مسیر پایدار است)
     """
     for attempt in range(3):
-        try:
-            bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                parse_mode=parse_mode,
-                disable_notification=False,  # همیشه صدا/نوتیف سیستم
-            )
+        res = _tg_api("sendMessage", {
+            "chat_id": int(chat_id),
+            "text": text[:4000],
+            "parse_mode": parse_mode,
+            "disable_notification": False,
+        })
+        if res:
             return True
-        except Exception as e:
-            print(f"send fail {attempt+1}:", e)
-            time.sleep(1.2 * (attempt + 1))
-    # ذخیره برای retry بعدی مانیتور
+        time.sleep(1.2 * (attempt + 1))
     try:
         data = load_json(NOTIFY_RETRY_FILE)
         key = str(chat_id)
@@ -701,13 +735,38 @@ def safe_send_message(bot: Bot, chat_id, text, parse_mode="HTML", important=Fals
             "tries": 0,
             "ts": datetime.now(timezone.utc).isoformat(),
             "important": bool(important),
+            "type": "text",
         })
-        # حداکثر ۱۰ پیام pending per user
         data[key] = data[key][-10:]
         save_json(NOTIFY_RETRY_FILE, data)
     except Exception as e:
         print("retry queue:", e)
     return False
+
+
+def safe_send_photo(bot: Bot, chat_id, photo_bytes, caption="", parse_mode="HTML"):
+    """ارسال عکس با کپشن از طریق HTTP مستقیم."""
+    if not photo_bytes:
+        return safe_send_message(bot, chat_id, caption or "📊", parse_mode=parse_mode)
+    for attempt in range(3):
+        try:
+            files = {"photo": ("session.png", photo_bytes, "image/png")}
+            payload = {
+                "chat_id": str(int(chat_id)),
+                "caption": (caption or "")[:1000],
+                "parse_mode": parse_mode,
+                "disable_notification": "false",
+            }
+            url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+            r = requests.post(url, data=payload, files=files, timeout=45)
+            if r.status_code == 200 and r.json().get("ok"):
+                return True
+            print(f"sendPhoto fail {attempt+1}:", r.text[:180])
+        except Exception as e:
+            print(f"sendPhoto err {attempt+1}:", e)
+        time.sleep(1.2 * (attempt + 1))
+    # fallback متن
+    return safe_send_message(bot, chat_id, caption or "📊 نمودار سشن", parse_mode=parse_mode)
 
 
 def flush_notify_retries(bot: Bot):
@@ -717,26 +776,27 @@ def flush_notify_retries(bot: Bot):
         keep = []
         for item in items:
             try:
-                bot.send_message(
-                    chat_id=int(uid_str),
-                    text=item.get("text", ""),
+                ok = safe_send_message(
+                    bot,
+                    int(uid_str),
+                    item.get("text", ""),
                     parse_mode=item.get("parse_mode") or "HTML",
-                    disable_notification=False,
+                    important=item.get("important", False),
                 )
-                changed = True
-            except Exception:
-                item["tries"] = int(item.get("tries", 0)) + 1
+                if ok:
+                    changed = True
+                    continue
+                item["tries"] = int(item.get("tries") or 0) + 1
                 if item["tries"] < MAX_NOTIFY_RETRIES:
                     keep.append(item)
                 else:
                     changed = True
-        if keep:
-            data[uid_str] = keep
-        else:
-            data.pop(uid_str, None)
-            changed = True
+            except Exception:
+                keep.append(item)
+        data[uid_str] = keep
     if changed:
         save_json(NOTIFY_RETRY_FILE, data)
+    return
 
 
 def get_current_price(symbol):
@@ -1376,11 +1436,9 @@ _last_session_scan = 0.0
 # لندن: ۰۷–۱۶ UTC | نیویورک: ۱۳–۲۲ UTC
 # ۸:۳۰ صبح ایران (IRST=UTC+3:30) → ۰۵:۰۰ UTC
 IRAN_MARKER_UTC_HOUR = 5
-# اگر ADMIN_IDS خالی باشد از ADMIN_ID تکی هم خوانده می‌شود
+# بارگذاری مجدد در صورت خالی بودن در import اولیه
 if not ADMIN_IDS:
-    _one = os.environ.get("ADMIN_ID", "").strip()
-    if _one.isdigit():
-        ADMIN_IDS = [int(_one)]
+    ADMIN_IDS = load_admin_ids()
 
 
 def list_active_subscriber_uids():
@@ -1522,9 +1580,11 @@ def refresh_symbol_session_levels(symbol):
 
 def format_session_levels_message(symbol, levels, now=None):
     now = now or datetime.now(timezone.utc)
+    # ایران IRST = UTC+3:30
+    iran = now + timedelta(hours=3, minutes=30)
     lines = [
         f"🌅 <b>سطوح سشن | {esc(symbol)}</b>",
-        f"UTC {now.hour:02d}:{now.minute:02d} | ایران ≈ {(now.hour + 3) % 24:02d}:{(now.minute + 30) % 60:02d} (+۳:۳۰)",
+        f"UTC {now.hour:02d}:{now.minute:02d} | ایران {iran.hour:02d}:{iran.minute:02d}",
         f"قیمت: <code>{pfmt(levels.get('price'))}</code>",
         "",
     ]
@@ -1555,10 +1615,69 @@ def format_session_levels_message(symbol, levels, now=None):
         lines.append("⏰ خط ۰۸:۳۰ ایران: هنوز آماده نیست")
     lines += [
         "",
-        "📌 در سشن نیویورک (۱۳–۲۲ UTC): لمس خطوط → نوتیف ریورس برای ادمین.",
+        "📌 در سشن نیویورک (۱۳–۲۲ UTC): لمس این خطوط → نوتیف ریورس + نمودار برای ادمین.",
         "⛔ ورود خودکار نیست. مدل آماری است نه تضمین برد.",
     ]
     return "\n".join(lines)
+
+
+def plot_session_levels_chart(symbol, levels):
+    """نمودار ۱H با خطوط لندن / NY / ۰۸:۳۰ ایران."""
+    try:
+        raw = fetch_klines(symbol, "1h", limit=72)
+        if raw is None or len(raw) < 20:
+            return None
+        df = closed_klines(raw)
+        if df is None or len(df) < 15:
+            df = raw.copy()
+        fig, ax = plt.subplots(figsize=(11, 6), facecolor="#0d1117")
+        ax.set_facecolor("#0d1117")
+        closes = df["close"].astype(float).values
+        highs = df["high"].astype(float).values
+        lows = df["low"].astype(float).values
+        x = np.arange(len(closes))
+        # کندل ساده
+        for i in range(len(closes)):
+            o = float(df["open"].iloc[i])
+            c = closes[i]
+            color = "#26a69a" if c >= o else "#ef5350"
+            ax.plot([i, i], [lows[i], highs[i]], color=color, lw=0.8, alpha=0.9)
+            ax.plot([i, i], [min(o, c), max(o, c)], color=color, lw=2.2, solid_capstyle="butt")
+        price = float(levels.get("price") or closes[-1])
+        ax.axhline(price, color="#e0e0e0", ls="--", lw=0.9, alpha=0.7, label=f"Price {pfmt(price)}")
+        lon = levels.get("london") or {}
+        if lon.get("high"):
+            ax.axhline(float(lon["high"]), color="#ff9800", lw=1.4, label=f"London H {pfmt(lon['high'])}")
+        if lon.get("low"):
+            ax.axhline(float(lon["low"]), color="#ffb74d", lw=1.2, ls=":", label=f"London L {pfmt(lon['low'])}")
+        ny = levels.get("ny_prev") or {}
+        if ny.get("high"):
+            ax.axhline(float(ny["high"]), color="#42a5f5", lw=1.4, label=f"NY H {pfmt(ny['high'])}")
+        if ny.get("low"):
+            ax.axhline(float(ny["low"]), color="#90caf9", lw=1.2, ls=":", label=f"NY L {pfmt(ny['low'])}")
+        mk = levels.get("marker") or {}
+        if mk.get("level"):
+            ax.axhline(float(mk["level"]), color="#ce93d8", lw=1.6, label=f"IR 08:30 {pfmt(mk['level'])}")
+        ax.set_title(f"{symbol} | Session Levels (1H)", color="white", fontsize=12, pad=8)
+        ax.tick_params(colors="#aaa", labelsize=8)
+        ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+        ax.legend(loc="upper left", fontsize=7, facecolor="#1a1a1a", edgecolor="#333", labelcolor="white")
+        for spine in ax.spines.values():
+            spine.set_color("#333")
+        ax.grid(True, alpha=0.15, color="#888")
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=140, facecolor=fig.get_facecolor())
+        plt.close(fig)
+        buf.seek(0)
+        return buf.read()
+    except Exception as e:
+        print("plot_session_levels_chart:", e)
+        try:
+            plt.close("all")
+        except Exception:
+            pass
+        return None
 
 
 def _touch_reverse_signal(price, atr, level, side_preference=None):
@@ -1630,6 +1749,7 @@ def admin_session_strategy_scan(bot: Bot, force_morning=False):
     scan_symbols = list(DEFAULT_SYMBOLS)
 
     if should_morning:
+        any_ok = False
         for symbol in morning_symbols:
             try:
                 levels = refresh_symbol_session_levels(symbol)
@@ -1637,26 +1757,43 @@ def admin_session_strategy_scan(bot: Bot, force_morning=False):
                     for admin_id in ADMIN_IDS:
                         safe_send_message(
                             bot, admin_id,
-                            f"⚠️ سطوح سشن: دریافت داده <code>{esc(symbol)}</code> ناموفق بود. چند دقیقه بعد دوباره تلاش می‌شود.",
+                            f"⚠️ سطوح سشن: دریافت داده <code>{esc(symbol)}</code> ناموفق — دوباره تلاش می‌شود.",
                             important=True,
                         )
+                    # فلگ صبح نزن تا دوباره تلاش شود
                     continue
                 msg = format_session_levels_message(symbol, levels, now)
+                chart = plot_session_levels_chart(symbol, levels)
+                sent_one = False
                 for admin_id in ADMIN_IDS:
-                    safe_send_message(bot, admin_id, msg, important=True)
-                prev = state.get(symbol) or {}
-                prev.update({
-                    "london": levels.get("london"),
-                    "ny_prev": levels.get("ny_prev"),
-                    "marker": levels.get("marker"),
-                    "updated": levels.get("updated"),
-                    f"morning_{day}": True,
-                })
-                state[symbol] = prev
-                state[morning_global] = datetime.now(timezone.utc).isoformat()
-                print(f"Session morning sent for {symbol} to {ADMIN_IDS}")
+                    if chart:
+                        ok = safe_send_photo(bot, admin_id, chart, caption=msg)
+                    else:
+                        ok = safe_send_message(bot, admin_id, msg, important=True)
+                    print(f"morning notify admin={admin_id} ok={ok}")
+                    sent_one = sent_one or ok
+                if sent_one:
+                    any_ok = True
+                    prev = state.get(symbol) or {}
+                    prev.update({
+                        "london": levels.get("london"),
+                        "ny_prev": levels.get("ny_prev"),
+                        "marker": levels.get("marker"),
+                        "updated": levels.get("updated"),
+                        f"morning_{day}": True,
+                    })
+                    state[symbol] = prev
+                else:
+                    print(f"Session morning FAILED for all admins symbol={symbol} ADMIN_IDS={ADMIN_IDS}")
             except Exception as e:
                 print(f"session morning {symbol}:", e)
+        # فقط در صورت ارسال موفق فلگ روزانه
+        if any_ok:
+            state[morning_global] = datetime.now(timezone.utc).isoformat()
+            print(f"Session morning OK day={day} admins={ADMIN_IDS}")
+        else:
+            state.pop(morning_global, None)
+            print(f"Session morning not marked — will retry. ADMIN_IDS={ADMIN_IDS}")
         save_session_state(state)
 
     # لمس در سشن نیویورک
@@ -2899,9 +3036,50 @@ def ma200_bias(df, price):
     return " | ".join(notes) if notes else None
 
 
+def detect_failed_hh_distribution(df, lookback=40):
+    """
+    ساختار Distribution از روی عکس آموزشی:
+    HHهای متوالی → New High Fail → شکست HL → فاز رنج توزیع → حرکت نزولی محتمل.
+    """
+    out = {"ok": False, "note": None, "direction": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.35)
+    highs = [n for n in nodes if n["type"] == "high"]
+    lows = [n for n in nodes if n["type"] == "low"]
+    if len(highs) < 3 or len(lows) < 2:
+        return out
+    h1, h2, h3 = highs[-3], highs[-2], highs[-1]
+    # New high fail: h3 نتوانسته سقف h2 را حفظ کند / نزدیک و برگشت
+    price = float(sub["close"].iloc[-1])
+    failed_hh = h3["price"] <= h2["price"] + atr * 0.15 and h2["price"] >= h1["price"] - atr * 0.2
+    # شکست آخرین HL
+    last_hl = lows[-1]["price"]
+    broke_hl = price < last_hl - atr * 0.1
+    # رنج فشرده نزدیک سقف (توزیع)
+    recent = sub.tail(12)
+    rng = float(recent["high"].max() - recent["low"].min())
+    consol = rng < atr * 4.5
+    if failed_hh and (broke_hl or consol):
+        out.update({
+            "ok": True,
+            "direction": "bearish",
+            "note": (
+                f"Distribution: شکست New-High / فشار فروش نزدیک سقف "
+                f"(HH≈{pfmt(h2['price'])} | HL≈{pfmt(last_hl)})"
+            ),
+        })
+    return out
+
+
 def detect_wyckoff_phase(df, lookback=50):
     """
     برچسب فاز وایکوف ساده: Accumulation / Markup / Distribution / Markdown / Re-*.
+    فازها: Accumulation → Realization/Markup → Distribution (چرخه سه‌مرحله‌ای).
     """
     out = {"phase": None, "note": None, "ok": False}
     if df is None or len(df) < lookback:
@@ -4617,20 +4795,21 @@ async def tools(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def sessions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """ارسال فوری سطوح سشن — فقط ادمین (تست / جبران پیام صبح)."""
+    """ارسال فوری سطوح سشن + نمودار — فقط ادمین (تست / جبران پیام صبح)."""
     if not is_private(update):
         return
     uid = update.effective_user.id
-    if not is_admin(uid):
-        await update.message.reply_text("❌ فقط ادمین.")
-        return
+    # اگر ADMIN_IDS در env ست شده ولی لیست خالی مانده، دوباره بخوان
+    global ADMIN_IDS
     if not ADMIN_IDS:
+        ADMIN_IDS = load_admin_ids()
+    if not is_admin(uid):
         await update.message.reply_text(
-            "⚠️ <code>ADMIN_IDS</code> یا <code>ADMIN_ID</code> در Environment رندر تنظیم نشده.",
+            f"❌ فقط ادمین.\nUID تو: <code>{uid}</code>\nADMIN_IDS فعلی: <code>{ADMIN_IDS}</code>",
             parse_mode="HTML",
         )
         return
-    status = await update.message.reply_text("⏳ در حال محاسبه سطوح سشن…")
+    status = await update.message.reply_text("⏳ در حال محاسبه سطوح سشن + نمودار…")
     try:
         symbol = "BTCUSDT"
         args = context.args or []
@@ -4643,10 +4822,21 @@ async def sessions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text("❌ دریافت کندل ناموفق. چند دقیقه بعد دوباره /sessions")
             return
         msg = format_session_levels_message(symbol, levels)
-        await status.edit_text(msg, parse_mode="HTML")
-        # ریست فلگ صبح تا اگر لازم بود دوباره اتومات برود — نه؛ فقط نمایش دستی
+        chart = plot_session_levels_chart(symbol, levels)
+        try:
+            await status.delete()
+        except Exception:
+            pass
+        if chart:
+            await update.message.reply_photo(photo=chart, caption=msg, parse_mode="HTML")
+        else:
+            await update.message.reply_text(msg, parse_mode="HTML")
+        # تست مسیر نوتیف HTTP مستقیم هم
+        ok_http = safe_send_message(None, uid, "✅ تست نوتیف HTTP — اگر این را دیدی مسیر هشدار خودکار سالم است.", important=True)
+        if not ok_http:
+            await update.message.reply_text("⚠️ مسیر HTTP نوتیف ناموفق بود — BOT_TOKEN را در لاگ رندر چک کن.")
     except Exception as e:
-        await status.edit_text(f"❌ {esc(str(e)[:150])}")
+        await update.message.reply_text(f"❌ {esc(str(e)[:200])}")
 
 
 async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -5212,6 +5402,7 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         wick_rej = detect_wick_rejection(df_4h, lookback=12)
         demand_zones = detect_demand_supply_zones(df_4h, lookback=40)
         wyckoff = detect_wyckoff_phase(df_4h, lookback=50)
+        dist_struct = detect_failed_hh_distribution(df_4h, lookback=45)
         retest_pat = detect_retest_patterns(df_4h, lookback=50)
         wolfe = detect_wolfe_hint(df_4h, lookback=40)
         obs = detect_order_blocks(df_4h)
@@ -5293,6 +5484,10 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 reasons.append(wyckoff.get("note"))
             else:
                 reasons.append(wyckoff.get("note") or ph)
+        if dist_struct and dist_struct.get("ok"):
+            if higher == "نزولی":
+                score = min(100, score + 4)
+            reasons.append(dist_struct.get("note"))
         # Retest patterns (پرچم/وج/مثلث)
         if retest_pat and retest_pat.get("ok"):
             if retest_pat.get("direction") == "bullish" and higher == "صعودی":
