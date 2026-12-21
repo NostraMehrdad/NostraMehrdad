@@ -1622,7 +1622,7 @@ def format_session_levels_message(symbol, levels, now=None):
 
 
 def plot_session_levels_chart(symbol, levels):
-    """نمودار ۱H با خطوط لندن / NY / ۰۸:۳۰ ایران."""
+    """نمودار ۱H شیک: قیمت راست + زمان واقعی + خطوط سشن."""
     try:
         raw = fetch_klines(symbol, "1h", limit=72)
         if raw is None or len(raw) < 20:
@@ -1630,44 +1630,39 @@ def plot_session_levels_chart(symbol, levels):
         df = closed_klines(raw)
         if df is None or len(df) < 15:
             df = raw.copy()
-        fig, ax = plt.subplots(figsize=(11, 6), facecolor="#0d1117")
-        ax.set_facecolor("#0d1117")
-        closes = df["close"].astype(float).values
-        highs = df["high"].astype(float).values
-        lows = df["low"].astype(float).values
-        x = np.arange(len(closes))
-        # کندل ساده
-        for i in range(len(closes)):
-            o = float(df["open"].iloc[i])
-            c = closes[i]
-            color = "#26a69a" if c >= o else "#ef5350"
-            ax.plot([i, i], [lows[i], highs[i]], color=color, lw=0.8, alpha=0.9)
-            ax.plot([i, i], [min(o, c), max(o, c)], color=color, lw=2.2, solid_capstyle="butt")
-        price = float(levels.get("price") or closes[-1])
-        ax.axhline(price, color="#e0e0e0", ls="--", lw=0.9, alpha=0.7, label=f"Price {pfmt(price)}")
+        plot_df = df.tail(64).copy().reset_index(drop=True)
+        n = len(plot_df)
+        price = float(levels.get("price") or plot_df["close"].iloc[-1])
+        fig, ax = plt.subplots(figsize=(12, 6.4), facecolor=CHART_BG)
+        ax.set_facecolor(CHART_PANEL)
+        for spine in ax.spines.values():
+            spine.set_color(CHART_SPINE)
+        _style_price_axis_right(ax)
+        ax.grid(True, alpha=0.14, color=CHART_GRID)
+        draw_candles(ax, plot_df, width=0.55)
+        ax.axhline(price, color="#e0e0e0", ls="--", lw=0.95, alpha=0.75, label=f"Price {pfmt(price)}")
         lon = levels.get("london") or {}
         if lon.get("high"):
-            ax.axhline(float(lon["high"]), color="#ff9800", lw=1.4, label=f"London H {pfmt(lon['high'])}")
+            ax.axhline(float(lon["high"]), color="#ff9800", lw=1.45, label=f"London H {pfmt(lon['high'])}")
         if lon.get("low"):
-            ax.axhline(float(lon["low"]), color="#ffb74d", lw=1.2, ls=":", label=f"London L {pfmt(lon['low'])}")
+            ax.axhline(float(lon["low"]), color="#ffb74d", lw=1.25, ls=":", label=f"London L {pfmt(lon['low'])}")
         ny = levels.get("ny_prev") or {}
         if ny.get("high"):
-            ax.axhline(float(ny["high"]), color="#42a5f5", lw=1.4, label=f"NY H {pfmt(ny['high'])}")
+            ax.axhline(float(ny["high"]), color="#42a5f5", lw=1.45, label=f"NY H {pfmt(ny['high'])}")
         if ny.get("low"):
-            ax.axhline(float(ny["low"]), color="#90caf9", lw=1.2, ls=":", label=f"NY L {pfmt(ny['low'])}")
+            ax.axhline(float(ny["low"]), color="#90caf9", lw=1.25, ls=":", label=f"NY L {pfmt(ny['low'])}")
         mk = levels.get("marker") or {}
         if mk.get("level"):
-            ax.axhline(float(mk["level"]), color="#ce93d8", lw=1.6, label=f"IR 08:30 {pfmt(mk['level'])}")
-        ax.set_title(f"{symbol} | Session Levels (1H)", color="white", fontsize=12, pad=8)
-        ax.tick_params(colors="#aaa", labelsize=8)
-        ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
-        ax.legend(loc="upper left", fontsize=7, facecolor="#1a1a1a", edgecolor="#333", labelcolor="white")
-        for spine in ax.spines.values():
-            spine.set_color("#333")
-        ax.grid(True, alpha=0.15, color="#888")
+            ax.axhline(float(mk["level"]), color="#ce93d8", lw=1.65, label=f"IR 08:30 {pfmt(mk['level'])}")
+        now_lbl = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        ax.set_title(f"{symbol} | Session Levels (1H)  ·  {now_lbl}", color="white", fontsize=11.5, pad=8, fontweight="bold")
+        ax.yaxis.set_major_formatter(_price_formatter(price))
+        ax.legend(loc="upper left", fontsize=6.8, facecolor="#161b22", edgecolor=CHART_SPINE, labelcolor="white")
+        ax.set_xlim(-1, n + 2)
+        _chart_time_axis(ax, plot_df, max_ticks=9, show_labels=True)
         fig.tight_layout()
         buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=140, facecolor=fig.get_facecolor())
+        fig.savefig(buf, format="png", dpi=155, facecolor=CHART_BG, bbox_inches="tight")
         plt.close(fig)
         buf.seek(0)
         return buf.read()
@@ -3072,6 +3067,75 @@ def detect_failed_hh_distribution(df, lookback=40):
                 f"Distribution: شکست New-High / فشار فروش نزدیک سقف "
                 f"(HH≈{pfmt(h2['price'])} | HL≈{pfmt(last_hl)})"
             ),
+        })
+    return out
+
+
+def detect_fvg_imbalance(df, lookback=30):
+    """
+    Fair Value Gap ساده (۳ کندل):
+    صعودی: low[i] > high[i-2] | نزولی: high[i] < low[i-2]
+    """
+    out = {"ok": False, "note": None, "direction": None, "zone": None}
+    if df is None or len(df) < 5:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    price = float(sub["close"].iloc[-1])
+    best = None
+    for i in range(2, len(sub)):
+        hi0 = float(sub["high"].iloc[i - 2])
+        lo0 = float(sub["low"].iloc[i - 2])
+        hi2 = float(sub["high"].iloc[i])
+        lo2 = float(sub["low"].iloc[i])
+        # bullish FVG
+        if lo2 > hi0 and (lo2 - hi0) >= atr * 0.15:
+            zone = (hi0, lo2)
+            if zone[0] <= price <= zone[1] * 1.002 or abs(price - zone[0]) / max(price, 1e-9) < 0.012:
+                best = ("صعودی", zone, f"FVG صعودی {pfmt(zone[0])}–{pfmt(zone[1])}")
+        # bearish FVG
+        if hi2 < lo0 and (lo0 - hi2) >= atr * 0.15:
+            zone = (hi2, lo0)
+            if zone[0] * 0.998 <= price <= zone[1] or abs(price - zone[1]) / max(price, 1e-9) < 0.012:
+                best = ("نزولی", zone, f"FVG نزولی {pfmt(zone[0])}–{pfmt(zone[1])}")
+    if best:
+        out.update({"ok": True, "direction": best[0], "zone": best[1], "note": best[2]})
+    return out
+
+
+def detect_wyckoff_spring(df, lookback=40):
+    """
+    Spring ساده: شکست جعلی زیر حمایت رنج + برگشت سریع داخل رنج (LPS).
+    """
+    out = {"ok": False, "note": None, "direction": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    body = sub.iloc[:-3]
+    if len(body) < 15:
+        return out
+    support = float(body["low"].quantile(0.15))
+    resist = float(body["high"].quantile(0.85))
+    last = sub.iloc[-1]
+    wick_low = float(last["low"])
+    close = float(last["close"])
+    # spring: سایه زیر support و کلوز بالای support
+    if wick_low < support - atr * 0.15 and close > support:
+        out.update({
+            "ok": True,
+            "direction": "صعودی",
+            "note": f"Wyckoff Spring: جاروی نقدینگی زیر {pfmt(support)} + برگشت (LPS محتمل)",
+        })
+    # upthrust آینه
+    wick_high = float(last["high"])
+    if wick_high > resist + atr * 0.15 and close < resist:
+        out.update({
+            "ok": True,
+            "direction": "نزولی",
+            "note": f"Wyckoff Upthrust: جاروی بالای {pfmt(resist)} + برگشت",
         })
     return out
 
@@ -4502,23 +4566,32 @@ def calculate_dollar_sl_tp(
 
 # -------------------- نمودارها --------------------
 
+CHART_BG = "#0d1117"
+CHART_PANEL = "#0d1117"
+CHART_GRID = "#2a2f3a"
+CHART_SPINE = "#3d4450"
+CHART_TICK = "#c9d1d9"
+
+
 def draw_candles(ax, df, width=0.55):
     o, h, l, c = df["open"].values, df["high"].values, df["low"].values, df["close"].values
     for i in range(len(df)):
-        color = "#2ed573" if c[i] >= o[i] else "#ff4757"
-        ax.plot([i, i], [l[i], h[i]], color=color, lw=0.85, zorder=3)
+        color = "#26a69a" if c[i] >= o[i] else "#ef5350"
+        ax.plot([i, i], [l[i], h[i]], color=color, lw=0.9, zorder=3, solid_capstyle="round")
         bottom = min(o[i], c[i])
         height = abs(c[i] - o[i]) or (h[i] - l[i]) * 0.02 or 1e-8
-        ax.add_patch(Rectangle((i - width / 2, bottom), width, height, facecolor=color, edgecolor=color, lw=0.35, zorder=4))
+        ax.add_patch(Rectangle((i - width / 2, bottom), width, height, facecolor=color, edgecolor=color, lw=0.3, zorder=4))
+
 
 def draw_hook_marker(ax, x, y, label, is_high=True):
-    color = "#ff4757" if is_high else "#1dd1a1"
+    color = "#ef5350" if is_high else "#26a69a"
     size = max(abs(y) * 0.008, 0.8)
     ax.scatter([x], [y], s=55, c=color, marker="s", zorder=15, edgecolors="white", linewidths=0.6)
     ty = y + size * 3.5 if is_high else y - size * 3.5
     ax.annotate(label, xy=(x, y), xytext=(x, ty), fontsize=7.5, ha="center", va="center",
                 color=color, fontweight="bold", zorder=16,
                 arrowprops=dict(arrowstyle="-", color=color, lw=0.8, alpha=0.7))
+
 
 def _price_formatter(price_sample):
     """فرمت محور قیمت بر اساس اندازه عدد."""
@@ -4529,6 +4602,62 @@ def _price_formatter(price_sample):
         return FormatStrFormatter("%.2f")
     return FormatStrFormatter("%.4f")
 
+
+def _style_price_axis_right(ax):
+    """ستون قیمت همیشه سمت راست."""
+    ax.yaxis.tick_right()
+    ax.yaxis.set_label_position("right")
+    ax.spines["left"].set_visible(False)
+    ax.spines["right"].set_color(CHART_SPINE)
+    ax.spines["top"].set_color(CHART_SPINE)
+    ax.spines["bottom"].set_color(CHART_SPINE)
+    ax.tick_params(axis="y", colors=CHART_TICK, labelsize=7, pad=2)
+
+
+def _chart_time_axis(ax, df, max_ticks=8, show_labels=True):
+    """
+    محور افقی با زمان واقعی کندل (از open_time میلی‌ثانیه UTC).
+    """
+    n = len(df)
+    if n <= 0:
+        return
+    times = None
+    if "open_time" in df.columns:
+        try:
+            ot = df["open_time"]
+            if not pd.api.types.is_datetime64_any_dtype(ot):
+                times = pd.to_datetime(ot, unit="ms", utc=True)
+            else:
+                times = pd.to_datetime(ot, utc=True)
+        except Exception:
+            times = None
+    step = max(1, n // max_ticks)
+    idxs = list(range(0, n, step))
+    if idxs[-1] != n - 1:
+        idxs.append(n - 1)
+    ax.set_xticks(idxs)
+    if not show_labels:
+        ax.set_xticklabels([])
+        return
+    if times is not None and len(times) == n:
+        try:
+            span_h = max((times.iloc[-1] - times.iloc[0]).total_seconds() / 3600.0, 0.01)
+        except Exception:
+            span_h = 24
+        labels = []
+        for i in idxs:
+            t = times.iloc[i]
+            if span_h <= 36:
+                labels.append(t.strftime("%d %H:%M"))
+            elif span_h <= 24 * 16:
+                labels.append(t.strftime("%m-%d %H:%M"))
+            else:
+                labels.append(t.strftime("%Y-%m-%d"))
+        ax.set_xticklabels(labels, rotation=22, ha="right", fontsize=6.4, color=CHART_TICK)
+    else:
+        ax.set_xticklabels([str(i) for i in idxs], fontsize=6.2, color=CHART_TICK)
+    ax.tick_params(axis="x", colors=CHART_TICK)
+
 def create_pro_chart(
     df, title, fibs=None, entry=None, sl=None, tp=None,
     sims=None, mean_path=None, level_864=None, show_nds_hooks=False, nds_info=None,
@@ -4537,18 +4666,18 @@ def create_pro_chart(
     plot_df = df.tail(max_bars).copy().reset_index(drop=True)
     n = len(plot_df)
     price_sample = float(plot_df["close"].iloc[-1])
-    fig = plt.figure(figsize=(14, 8.6), facecolor="#0d0d0d")
-    gs = GridSpec(4, 1, height_ratios=[3.7, 0.68, 0.68, 0.02], hspace=0.05)
+    fig = plt.figure(figsize=(14, 8.6), facecolor=CHART_BG)
+    gs = GridSpec(4, 1, height_ratios=[3.7, 0.68, 0.68, 0.02], hspace=0.06)
     ax = fig.add_subplot(gs[0])
     ax_macd = fig.add_subplot(gs[1], sharex=ax)
     ax_rsi = fig.add_subplot(gs[2], sharex=ax)
     for a in [ax, ax_macd, ax_rsi]:
-        a.set_facecolor("#0d0d0d")
-        a.tick_params(colors="#bbbbbb", labelsize=6.4)
+        a.set_facecolor(CHART_PANEL)
+        a.tick_params(colors=CHART_TICK, labelsize=6.4)
         for spine in a.spines.values():
-            spine.set_color("#333333")
-        a.yaxis.tick_right()
-        a.yaxis.set_label_position("right")
+            spine.set_color(CHART_SPINE)
+        _style_price_axis_right(a)
+        a.grid(True, alpha=0.14, color=CHART_GRID)
     draw_candles(ax, plot_df)
     ax.plot(plot_df["sma20"].values, color="#c39bd3", lw=0.9, label="MA20", alpha=0.85)
     ax.plot(plot_df["sma50"].values, color="#f39c12", lw=1.15, label="MA50")
@@ -4594,134 +4723,134 @@ def create_pro_chart(
             x = node["index"] - offset
             if 0 <= x < n:
                 draw_hook_marker(ax, x, node["price"], node.get("label", "?"), is_high=(node.get("type") == "high"))
-    ax.set_title(title, color="white", fontsize=10.5, pad=6)
-    ax.legend(loc="upper left", fontsize=5.5, facecolor="#1a1a1a", edgecolor="#333", labelcolor="white", ncol=4)
-    ax.grid(True, alpha=0.12, color="#444")
+    now_lbl = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    ax.set_title(f"{title}  ·  {now_lbl}", color="white", fontsize=10.8, pad=7, fontweight="bold")
+    ax.legend(loc="upper left", fontsize=5.5, facecolor="#161b22", edgecolor=CHART_SPINE, labelcolor="white", ncol=4)
     ax.yaxis.set_major_formatter(_price_formatter(price_sample))
     ax.set_xlim(-1, n + 10)
+    plt.setp(ax.get_xticklabels(), visible=False)
     if "macd" in plot_df.columns:
         hist = plot_df["macd_hist"].values
-        ax_macd.bar(range(n), hist, color=["#2ed573" if v >= 0 else "#ff4757" for v in hist], alpha=0.65, width=0.6)
+        ax_macd.bar(range(n), hist, color=["#26a69a" if v >= 0 else "#ef5350" for v in hist], alpha=0.65, width=0.6)
         ax_macd.plot(plot_df["macd"].values, color="#00bfff", lw=0.9)
         ax_macd.plot(plot_df["macd_signal"].values, color="#f39c12", lw=0.85)
         ax_macd.axhline(0, color="#555", lw=0.5, alpha=0.5)
-    ax_macd.set_ylabel("MACD", color="#888", fontsize=6.2)
-    ax_macd.grid(True, alpha=0.10, color="#444")
+    ax_macd.set_ylabel("MACD", color="#8b949e", fontsize=6.2)
     ax_macd.tick_params(labelbottom=False)
     ax_rsi.plot(plot_df["rsi"].values, color="#e056fd", lw=0.9)
     ax_rsi.axhline(70, color="#e74c3c", ls="--", lw=0.55, alpha=0.5)
     ax_rsi.axhline(30, color="#2ecc71", ls="--", lw=0.55, alpha=0.5)
     ax_rsi.set_ylim(0, 100)
-    ax_rsi.set_ylabel("RSI", color="#888", fontsize=6.2)
-    ax_rsi.grid(True, alpha=0.10, color="#444")
-    plt.setp(ax.get_xticklabels(), visible=False)
+    ax_rsi.set_ylabel("RSI", color="#8b949e", fontsize=6.2)
+    # زمان واقعی فقط روی پنل پایین
+    _chart_time_axis(ax_rsi, plot_df, max_ticks=8, show_labels=True)
     plt.setp(ax_macd.get_xticklabels(), visible=False)
+    fig.tight_layout()
     buf = io.BytesIO()
-    plt.savefig(buf, format="png", bbox_inches="tight", dpi=150, facecolor="#0d0d0d")
+    plt.savefig(buf, format="png", bbox_inches="tight", dpi=155, facecolor=CHART_BG)
     buf.seek(0)
     plt.close()
     return buf
 
 def create_entry_signal_chart(df, symbol, direction, entry, sl, tp, fibs=None, level_864=None, pullback_zone=None, max_bars=80):
     """
-    نمودار جداگانه فقط برای سیگنال قطعی:
-    Entry / SL / TP برچسب‌دار + EMA20/50 + ATR + فیبوهای نزدیک حرکت.
+    نمودار سیگنال قطعی — همان استایل شیک سشن:
+    قیمت راست، زمان واقعی UTC، Entry/SL/TP، EMA20/50، ATR، فیبو.
     """
     plot_df = df.tail(max_bars).copy().reset_index(drop=True)
     n = len(plot_df)
     price_sample = float(plot_df["close"].iloc[-1])
-    fig = plt.figure(figsize=(13.5, 7.2), facecolor="#0d0d0d")
+    fig = plt.figure(figsize=(13.8, 7.4), facecolor=CHART_BG)
     ax = fig.add_subplot(111)
-    ax.set_facecolor("#0d0d0d")
-    ax.tick_params(colors="#bbbbbb", labelsize=7)
+    ax.set_facecolor(CHART_PANEL)
+    ax.tick_params(colors=CHART_TICK, labelsize=7)
     for spine in ax.spines.values():
-        spine.set_color("#333333")
-    ax.yaxis.tick_right()
-    ax.yaxis.set_label_position("right")
+        spine.set_color(CHART_SPINE)
+    _style_price_axis_right(ax)
+    ax.grid(True, alpha=0.14, color=CHART_GRID)
 
-    draw_candles(ax, plot_df, width=0.6)
+    draw_candles(ax, plot_df, width=0.58)
 
-    # فقط EMA20 و EMA50
     if "ema20" in plot_df.columns:
-        ax.plot(plot_df["ema20"].values, color="#2ecc71", lw=1.4, label="EMA20", zorder=5)
+        ax.plot(plot_df["ema20"].values, color="#2ecc71", lw=1.35, label="EMA20", zorder=5)
     if "ema50" in plot_df.columns:
-        ax.plot(plot_df["ema50"].values, color="#e74c3c", lw=1.5, label="EMA50", zorder=5)
-
-    # ATR به‌صورت نقطه‌چین
+        ax.plot(plot_df["ema50"].values, color="#e74c3c", lw=1.4, label="EMA50", zorder=5)
     if "atr_upper" in plot_df.columns:
-        ax.plot(plot_df["atr_upper"].values, color="#95a5a6", lw=1.0, ls=":", alpha=0.85, label="ATR+")
-        ax.plot(plot_df["atr_lower"].values, color="#95a5a6", lw=1.0, ls=":", alpha=0.85, label="ATR-")
+        ax.plot(plot_df["atr_upper"].values, color="#95a5a6", lw=0.95, ls=":", alpha=0.85, label="ATR+")
+        ax.plot(plot_df["atr_lower"].values, color="#95a5a6", lw=0.95, ls=":", alpha=0.85, label="ATR-")
 
-    # فیبوهای نزدیک حرکت
     near = nearby_fibs(fibs, entry or price_sample, max_n=5) if fibs else {}
     fib_colors = {"0.0": "#ecf0f1", "0.236": "#e74c3c", "0.382": "#e67e22", "0.5": "#f1c40f",
                   "0.618": "#2ecc71", "0.786": "#3498db", "1.0": "#9b59b6"}
     for k, v in near.items():
         c = fib_colors.get(k, "#aaaaaa")
         ax.axhline(v, color=c, ls="--", lw=0.9, alpha=0.8)
-        ax.text(n + 0.8, v, f"Fib {k}  {pfmt(v)}", fontsize=7, va="center", color=c, fontweight="bold")
+        ax.text(n + 0.7, v, f"Fib {k}  {pfmt(v)}", fontsize=6.8, va="center", color=c, fontweight="bold")
 
     if level_864 is not None:
         ax.axhline(level_864, color="#f1c40f", lw=1.5, ls="-.", alpha=0.95)
-        ax.text(n + 0.8, level_864, f"86.4%  {pfmt(level_864)}", fontsize=7.5, va="center",
+        ax.text(n + 0.7, level_864, f"86.4%  {pfmt(level_864)}", fontsize=7.2, va="center",
                 color="#f1c40f", fontweight="bold")
 
     if pullback_zone:
         zlo, zhi = pullback_zone
-        ax.axhspan(zlo, zhi, color="#3498db", alpha=0.18, label="Pullback Zone")
+        ax.axhspan(zlo, zhi, color="#3498db", alpha=0.16, label="Pullback Zone")
 
-    # Entry / SL / TP با برچسب واضح
     if entry is not None:
         ax.axhline(entry, color="#2980b9", lw=2.0, zorder=8)
         ax.annotate(
             f"ENTRY  {pfmt(entry)}",
-            xy=(n - 1, entry), xytext=(n * 0.55, entry),
+            xy=(n - 1, entry), xytext=(max(n * 0.5, 2), entry),
             fontsize=9, color="#5dade2", fontweight="bold",
             arrowprops=dict(arrowstyle="->", color="#5dade2", lw=1.2),
-            bbox=dict(boxstyle="round,pad=0.25", facecolor="#1a1a2e", edgecolor="#2980b9", alpha=0.9),
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#161b22", edgecolor="#2980b9", alpha=0.92),
             zorder=12,
         )
     if sl is not None:
         ax.axhline(sl, color="#c0392b", lw=1.8, zorder=8)
         ax.annotate(
             f"SL  {pfmt(sl)}",
-            xy=(n - 1, sl), xytext=(n * 0.35, sl),
+            xy=(n - 1, sl), xytext=(max(n * 0.32, 1), sl),
             fontsize=8.5, color="#e74c3c", fontweight="bold",
             arrowprops=dict(arrowstyle="->", color="#e74c3c", lw=1.1),
-            bbox=dict(boxstyle="round,pad=0.25", facecolor="#1a1a2e", edgecolor="#c0392b", alpha=0.9),
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#161b22", edgecolor="#c0392b", alpha=0.92),
             zorder=12,
         )
     if tp is not None:
         ax.axhline(tp, color="#27ae60", lw=1.8, zorder=8)
         ax.annotate(
             f"TP  {pfmt(tp)}",
-            xy=(n - 1, tp), xytext=(n * 0.35, tp),
+            xy=(n - 1, tp), xytext=(max(n * 0.32, 1), tp),
             fontsize=8.5, color="#2ecc71", fontweight="bold",
             arrowprops=dict(arrowstyle="->", color="#2ecc71", lw=1.1),
-            bbox=dict(boxstyle="round,pad=0.25", facecolor="#1a1a2e", edgecolor="#27ae60", alpha=0.9),
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#161b22", edgecolor="#27ae60", alpha=0.92),
             zorder=12,
         )
 
     dir_emoji = "🟢 LONG" if direction == "LONG" else "🔴 SHORT"
-    ax.set_title(f"سیگنال قطعی | {symbol} | 4H | {dir_emoji}", color="white", fontsize=12, pad=8, fontweight="bold")
-    ax.legend(loc="upper left", fontsize=6.5, facecolor="#1a1a1a", edgecolor="#333", labelcolor="white", ncol=3)
-    ax.grid(True, alpha=0.14, color="#444")
+    now_lbl = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    ax.set_title(f"سیگنال قطعی | {symbol} | 4H | {dir_emoji}  ·  {now_lbl}",
+                 color="white", fontsize=11.5, pad=8, fontweight="bold")
+    ax.legend(loc="upper left", fontsize=6.4, facecolor="#161b22", edgecolor=CHART_SPINE,
+              labelcolor="white", ncol=3)
     ax.yaxis.set_major_formatter(_price_formatter(price_sample))
     ax.set_xlim(-1, n + 14)
+    _chart_time_axis(ax, plot_df, max_ticks=9, show_labels=True)
 
-    # حاشیه عمودی برای خوانایی برچسب‌ها
     ys = [y for y in [entry, sl, tp, level_864] if y is not None]
     if near:
-        ys.extend(near.values())
+        ys.extend(list(near.values()))
+    ys.extend([float(plot_df["low"].min()), float(plot_df["high"].max())])
     if ys:
         ymin, ymax = min(ys), max(ys)
-        pad = (ymax - ymin) * 0.12 or price_sample * 0.01
+        pad = (ymax - ymin) * 0.10 or price_sample * 0.008
         ax.set_ylim(ymin - pad, ymax + pad)
 
+    fig.tight_layout()
     buf = io.BytesIO()
-    plt.savefig(buf, format="png", bbox_inches="tight", dpi=155, facecolor="#0d0d0d")
+    fig.savefig(buf, format="png", bbox_inches="tight", dpi=160, facecolor=CHART_BG)
     buf.seek(0)
-    plt.close()
+    plt.close(fig)
     return buf
 
 def create_nds_weekly_chart(df, title, geo):
@@ -5403,6 +5532,8 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         demand_zones = detect_demand_supply_zones(df_4h, lookback=40)
         wyckoff = detect_wyckoff_phase(df_4h, lookback=50)
         dist_struct = detect_failed_hh_distribution(df_4h, lookback=45)
+        fvg_ctx = detect_fvg_imbalance(df_4h, lookback=28)
+        spring_ctx = detect_wyckoff_spring(df_4h, lookback=40)
         retest_pat = detect_retest_patterns(df_4h, lookback=50)
         wolfe = detect_wolfe_hint(df_4h, lookback=40)
         obs = detect_order_blocks(df_4h)
@@ -5488,6 +5619,14 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             if higher == "نزولی":
                 score = min(100, score + 4)
             reasons.append(dist_struct.get("note"))
+        if fvg_ctx and fvg_ctx.get("ok"):
+            if fvg_ctx.get("direction") == higher:
+                score = min(100, score + 3)
+            reasons.append(fvg_ctx.get("note"))
+        if spring_ctx and spring_ctx.get("ok"):
+            if spring_ctx.get("direction") == higher:
+                score = min(100, score + 4)
+            reasons.append(spring_ctx.get("note"))
         # Retest patterns (پرچم/وج/مثلث)
         if retest_pat and retest_pat.get("ok"):
             if retest_pat.get("direction") == "bullish" and higher == "صعودی":
