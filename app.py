@@ -3213,6 +3213,76 @@ def detect_wyckoff_spring(df, lookback=40):
     return out
 
 
+def detect_head_and_shoulders(df, lookback=50):
+    """سر و شانه تقریبی از سوئینگ‌ها + خط گردن."""
+    out = {"ok": False, "note": None, "direction": None, "neckline": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.35)
+    highs = [n for n in nodes if n["type"] == "high"]
+    lows = [n for n in nodes if n["type"] == "low"]
+    price = float(sub["close"].iloc[-1])
+    if len(highs) >= 3 and len(lows) >= 2:
+        l, h, r = highs[-3], highs[-2], highs[-1]
+        if h["price"] > l["price"] + atr * 0.3 and h["price"] > r["price"] + atr * 0.3:
+            if abs(l["price"] - r["price"]) <= atr * 1.2:
+                neck_lows = [x for x in lows if l["index"] < x["index"] < r["index"]]
+                if neck_lows:
+                    neck = min(x["price"] for x in neck_lows)
+                    if price < neck or abs(price - neck) / max(price, 1e-9) < 0.008:
+                        out.update({
+                            "ok": True, "direction": "نزولی", "neckline": neck,
+                            "note": f"Head&Shoulders | گردن ≈ {pfmt(neck)} → فروش بعد از شکست/ریتست",
+                        })
+                        return out
+    if len(lows) >= 3 and len(highs) >= 2:
+        l, h, r = lows[-3], lows[-2], lows[-1]
+        if h["price"] < l["price"] - atr * 0.3 and h["price"] < r["price"] - atr * 0.3:
+            if abs(l["price"] - r["price"]) <= atr * 1.2:
+                neck_highs = [x for x in highs if l["index"] < x["index"] < r["index"]]
+                if neck_highs:
+                    neck = max(x["price"] for x in neck_highs)
+                    if price > neck or abs(price - neck) / max(price, 1e-9) < 0.008:
+                        out.update({
+                            "ok": True, "direction": "صعودی", "neckline": neck,
+                            "note": f"Inverse H&S | گردن ≈ {pfmt(neck)} → خرید بعد از شکست/ریتست",
+                        })
+    return out
+
+
+def detect_buyer_seller_power(df, lookback=6):
+    """قدرت خریدار/فروشنده از بدنه و موقعیت کلوز (مقیاس ۱–۶)."""
+    out = {"ok": False, "note": None, "bias": "خنثی", "level": 3}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback)
+    bodies = (sub["close"] - sub["open"]).abs()
+    ranges = (sub["high"] - sub["low"]).replace(0, np.nan)
+    close_pos = (sub["close"] - sub["low"]) / ranges
+    bull = float((sub["close"] > sub["open"]).sum())
+    avg_body = float(bodies.mean())
+    last_body = float(bodies.iloc[-1])
+    last_cp = float(close_pos.iloc[-1]) if pd.notna(close_pos.iloc[-1]) else 0.5
+    if bull >= lookback - 1 and last_body >= avg_body * 1.2 and last_cp > 0.7:
+        level, bias, note = 1, "صعودی", "قدرت خریدار ۱/۶ — کنترل کامل خریداران"
+    elif bull >= lookback // 2 + 1 and last_cp > 0.55:
+        level, bias, note = 2, "صعودی", "قدرت خریدار ۲/۶ — خریداران هنوز قوی"
+    elif last_cp >= 0.45 and last_cp <= 0.6:
+        level, bias, note = 3, "خنثی", "قدرت ۳/۶ — فروشنده فشار آورد ولی خریدار کنترل دارد"
+    elif last_cp < 0.45 and last_body > avg_body * 0.8:
+        level, bias, note = 5, "نزولی", "قدرت ۵/۶ — فروشنده فعال‌تر"
+    elif last_cp < 0.35:
+        level, bias, note = 6, "نزولی", "قدرت ۶/۶ — فروشنده غالب / خریدار ضعیف"
+    else:
+        level, bias, note = 4, "خنثی", "قدرت ۴/۶ — تعادل نسبی با تمایل فروش"
+    out.update({"ok": True, "level": level, "bias": bias, "note": note})
+    return out
+
+
 def detect_wyckoff_phase(df, lookback=50):
     """
     برچسب فاز وایکوف ساده: Accumulation / Markup / Distribution / Markdown / Re-*.
