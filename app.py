@@ -67,10 +67,12 @@ SUBSCRIPTION_PRICE = 10
 SUBSCRIPTION_DAYS = 30
 
 # جفت‌های پیش‌فرض
-DEFAULT_SYMBOLS = ["BTCUSDT", "QNTUSDT", "XRPUSDT", "XLMUSDT", "HBARUSDT"]
+# فقط جفت‌های اصلی مورد تمرکز کاربر
+DEFAULT_SYMBOLS = ["BTCUSDT", "QNTUSDT", "XRPUSDT"]
 WATCHLIST_MOVE_PCT = 1.8  # درصد حرکت برای نوتیف واچ‌لیست
 NOTIFY_RETRY_FILE = "notify_retry.json"
 MAX_NOTIFY_RETRIES = 5
+SIGNAL_STATE_FILE = "signal_state.json"  # آخرین جهت سیگنال برای جلوگیری از اسپم
 
 USERS_FILE = "users.json"
 JOURNAL_FILE = "journal.json"
@@ -93,8 +95,8 @@ RATE_LIMIT_SECONDS = 45
 MONITOR_INTERVAL = 55  # سریع‌تر برای هشدار وقتی دستگاه/تلگرام بسته است
 DANGER_PERCENT = 0.35
 PULLBACK_ALERT_PCT = 0.012
-MIN_SIGNAL_SCORE = 70
-PRE_ALERT_SCORE_MIN = 60
+MIN_SIGNAL_SCORE = 72
+PRE_ALERT_SCORE_MIN = 78
 MIN_RANGE_MOVE_PCT = 3.0
 NDS_86 = 0.864
 ONCHAIN_CACHE_HOURS = 18
@@ -103,7 +105,8 @@ ALT_BTC_BLOCK_SCORE = 80
 SIGNAL_LOCK_HOURS = 3
 CAPTION_MAX = 1000
 MIN_RR = 1.5
-PRE_ALERT_COOLDOWN_MIN = 45
+PRE_ALERT_COOLDOWN_MIN = 360  # ۶ ساعت
+PRE_ALERT_AUTO_ENABLED = False  # خاموش: اسپم «هنوز قطعی نیست»
 # اسکالپ — سلسله‌مراتب Analysis→Entry برای همه سشن‌ها
 SCALP_TF_ALLOWED = ("5m", "15m", "30m")
 SCALP_HTF_MAP = {
@@ -112,7 +115,7 @@ SCALP_HTF_MAP = {
     "30m": {"primary": "4h", "filters": ["4h", "1h"], "label": "تحلیل ۴H (+۱H)"},
 }
 SCALP_LOCK_MINUTES = 75
-SCALP_MIN_SCORE = 68
+SCALP_MIN_SCORE = 70
 
 NDS_INTERVALS = [
     ("15m", "۱۵ دقیقه"), ("2h", "۲ ساعت"), ("4h", "۴ ساعت"),
@@ -566,6 +569,51 @@ def mark_pre_alert(uid, symbol, score, note):
         "ts": datetime.now(timezone.utc).isoformat(),
     }
     save_json(PRE_ALERT_FILE, data)
+
+
+def get_last_signal_state(uid, symbol):
+    data = load_json(SIGNAL_STATE_FILE)
+    return data.get(f"{uid}:{symbol.upper()}") or {}
+
+
+def set_last_signal_state(uid, symbol, direction, entry, sl, tp, score):
+    data = load_json(SIGNAL_STATE_FILE)
+    data[f"{uid}:{symbol.upper()}"] = {
+        "direction": direction,
+        "entry": float(entry) if entry is not None else None,
+        "sl": float(sl) if sl is not None else None,
+        "tp": float(tp) if tp is not None else None,
+        "score": int(score) if score is not None else None,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    save_json(SIGNAL_STATE_FILE, data)
+
+
+def signal_changed(uid, symbol, direction, entry, sl, tp):
+    """
+    فقط وقتی نوتیف بده که:
+    - اولین سیگنال باشد، یا
+    - جهت عوض شده باشد، یا
+    - SL/TP به‌طور معنادار تغییر کرده باشد
+    """
+    prev = get_last_signal_state(uid, symbol)
+    if not prev or not prev.get("direction"):
+        return True
+    if prev.get("direction") != direction:
+        return True
+    try:
+        if entry and prev.get("entry"):
+            if abs(float(entry) - float(prev["entry"])) / max(abs(float(entry)), 1e-9) > 0.008:
+                return True
+        if sl and prev.get("sl"):
+            if abs(float(sl) - float(prev["sl"])) / max(abs(float(sl)), 1e-9) > 0.012:
+                return True
+        if tp and prev.get("tp"):
+            if abs(float(tp) - float(prev["tp"])) / max(abs(float(tp)), 1e-9) > 0.012:
+                return True
+    except Exception:
+        return True
+    return False
 
 def set_pullback_zone(uid, symbol, direction, zone_low, zone_high, entry, sl, tp, score):
     data = load_json(PULLBACK_ZONE_FILE)
@@ -1883,9 +1931,10 @@ def ensure_default_watchlist(uid):
 
 def quick_default_signal_scan(bot: Bot, alerts_state=None):
     """
-    هر ~۱۰ دقیقه جفت‌های پیش‌فرض را روی ۴H بسته‌شده چک می‌کند.
-    در صورت امتیاز بالا / نزدیک سیگنال به مشترکین نوتیف می‌فرستد (حتی اگر اپ بسته باشد).
-    ورود خودکار ندارد.
+    اسکن BTC/QNT/XRP روی ۴H بسته‌شده.
+    فقط وقتی نوتیف می‌دهد که سیگنال کامل (جهت + Entry + SL + TP) باشد.
+    Pre-Alert «هنوز قطعی نیست» ارسال نمی‌شود.
+    اگر جهت/سطوح نسبت به قبل عوض نشود، دوباره اسپم نمی‌کند.
     """
     global _last_default_scan
     now_ts = time.time()
@@ -1909,15 +1958,20 @@ def quick_default_signal_scan(bot: Bot, alerts_state=None):
             df = closed_klines(raw)
             if df is None or len(df) < 30:
                 continue
-            df = df.copy()
-            df["rsi"] = safe_rsi(df["close"])
-            df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
-            df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+            df = add_indicators(df.copy())
             price = float(df["close"].iloc[-1])
-            rsi = float(df["rsi"].iloc[-1])
-            geo = analyze_nds(df)
+            rsi = float(df["rsi"].iloc[-1]) if "rsi" in df.columns else 50.0
+            try:
+                geo = analyze_nds_official(df, price=price)
+            except Exception:
+                try:
+                    geo = analyze_nds(df)
+                except Exception:
+                    geo = {"bias": "خنثی", "trade_allowed": False}
             higher = (geo or {}).get("bias") or "خنثی"
-            score = 50.0
+            funding_info = get_funding_info(symbol)
+            funding = funding_info.get("rate")
+            score = 48.0
             reasons = []
             if geo and geo.get("trade_allowed"):
                 score += 18
@@ -1926,11 +1980,24 @@ def quick_default_signal_scan(bot: Bot, alerts_state=None):
                 score += 8
             if higher == "نزولی" and rsi > 35:
                 score += 8
-            e20, e50 = float(df["ema20"].iloc[-1]), float(df["ema50"].iloc[-1])
+            e20 = float(df["ema20"].iloc[-1]) if "ema20" in df.columns else price
+            e50 = float(df["ema50"].iloc[-1]) if "ema50" in df.columns else price
             if higher == "صعودی" and e20 > e50 and price > e20:
                 score += 6
             if higher == "نزولی" and e20 < e50 and price < e20:
                 score += 6
+            # فاندینگ واقعی در امتیاز
+            if funding is not None:
+                try:
+                    fr = float(funding)
+                    if higher == "صعودی" and fr < 0:
+                        score += 4
+                        reasons.append(f"فاندینگ منفی {fr:.4%}")
+                    elif higher == "نزولی" and fr > 0:
+                        score += 4
+                        reasons.append(f"فاندینگ مثبت {fr:.4%}")
+                except Exception:
+                    pass
             fake = detect_fake_breakout(df, lookback=24)
             if fake and fake.get("ok"):
                 score += 4
@@ -1939,62 +2006,68 @@ def quick_default_signal_scan(bot: Bot, alerts_state=None):
             if sh and sh.get("ok"):
                 score += 4
                 reasons.append(sh.get("note") or "LiqGrab")
-            score = max(0, min(100, score))
+            score = max(0, min(100, int(score)))
 
             direction = None
-            if score >= 72 and higher == "صعودی" and (geo or {}).get("trade_allowed"):
+            if score >= MIN_SIGNAL_SCORE and higher == "صعودی" and (geo or {}).get("trade_allowed"):
                 direction = "LONG"
-            elif score >= 72 and higher == "نزولی" and (geo or {}).get("trade_allowed"):
+            elif score >= MIN_SIGNAL_SCORE and higher == "نزولی" and (geo or {}).get("trade_allowed"):
                 direction = "SHORT"
 
+            # بدون سیگنال کامل → هیچ Pre-Alert خودکاری ارسال نمی‌شود
+            if not direction:
+                continue
+
             candle_ts = last_closed_candle_ts(raw)
+            atr = float(calc_atr(df).iloc[-1] or price * 0.01)
+            if direction == "LONG":
+                entry, sl, tp = price, price - atr * 1.2, price + atr * 2.0
+            else:
+                entry, sl, tp = price, price + atr * 1.2, price - atr * 2.0
+
+            fund_line = "فاندینگ: نامشخص"
+            if funding is not None:
+                try:
+                    fund_line = f"فاندینگ: <code>{float(funding):+.4%}</code>"
+                    if funding_info.get("next_time"):
+                        fund_line += f" | بعدی {esc(str(funding_info.get('next_time')))}"
+                except Exception:
+                    pass
+
             for uid in uids:
                 try:
                     if get_open_position(uid):
                         continue
-                    ua_key = str(uid)
-                    # پیش‌هشدار
-                    if direction is None and score >= PRE_ALERT_SCORE_MIN and can_send_pre_alert(uid, symbol):
-                        mark_pre_alert(uid, symbol, score, "auto-scan")
-                        safe_send_message(
-                            bot, uid,
-                            (
-                                f"🔔 <b>Pre-Alert خودکار | {esc(symbol)}</b>\n"
-                                f"امتیاز ≈ <code>{int(score)}</code> | بایاس {esc(higher)}\n"
-                                f"قیمت <code>{pfmt(price)}</code> | سشن {esc(session.get('name'))}\n"
-                                f"هنوز سیگنال قطعی نیست.\n"
-                                f"<code>/predict {esc(symbol)}</code> یا <code>/scalp {esc(symbol)} 15m</code>"
-                            ),
-                            important=True,
-                        )
+                    # فقط اگر جهت/سطوح نسبت به قبل عوض شده
+                    if not signal_changed(uid, symbol, direction, entry, sl, tp):
                         continue
-                    # سیگنال قوی‌تر
-                    if direction and candle_ts:
-                        if was_notified(uid, symbol, candle_ts):
-                            continue
+                    if candle_ts and was_notified(uid, symbol, candle_ts):
+                        # اگر فقط همان کندل است و state هم عوض نشده، رد
+                        continue
+                    if candle_ts:
                         mark_notified(uid, symbol, candle_ts)
-                        atr = float(calc_atr(df).iloc[-1] or price * 0.01)
-                        if direction == "LONG":
-                            entry, sl, tp = price, price - atr * 1.2, price + atr * 2.0
-                        else:
-                            entry, sl, tp = price, price + atr * 1.2, price - atr * 2.0
-                        safe_send_message(
-                            bot, uid,
-                            (
-                                f"🚨 <b>هشدار سیگنال خودکار | {esc(symbol)}</b>\n"
-                                f"{'🟢 LONG' if direction == 'LONG' else '🔴 SHORT'}\n"
-                                f"امتیاز <code>{int(score)}</code> | NDS {esc(higher)}\n"
-                                f"ورود حدود <code>{pfmt(entry)}</code>\n"
-                                f"SL <code>{pfmt(sl)}</code> | TP <code>{pfmt(tp)}</code>\n"
-                                f"سشن: {esc(session.get('name'))}\n"
-                                f"⛔ ورود خودکار نیست — اول <code>/predict {esc(symbol)}</code> بزن\n"
-                                f"ثبت ژورنال بعد از ورود دستی: <code>/confirm</code>"
-                            ),
-                            important=True,
-                        )
+                    set_last_signal_state(uid, symbol, direction, entry, sl, tp, score)
+                    dir_emoji = "🟢 LONG" if direction == "LONG" else "🔴 SHORT"
+                    why = " · ".join(reasons[:3]) if reasons else "NDS + ساختار"
+                    safe_send_message(
+                        bot, uid,
+                        (
+                            f"🎯 <b>سیگنال خودکار | {esc(symbol)}</b>\n"
+                            f"{dir_emoji} | امتیاز <code>{score}</code>\n"
+                            f"سشن: {esc(session.get('name'))}\n"
+                            f"ورود: <code>{pfmt(entry)}</code>\n"
+                            f"SL: <code>{pfmt(sl)}</code>\n"
+                            f"TP: <code>{pfmt(tp)}</code>\n"
+                            f"{fund_line}\n"
+                            f"دلیل: {esc(why)}\n"
+                            f"⛔ ورود خودکار نیست — اول تأیید کن.\n"
+                            f"<code>/predict {esc(symbol)}</code> · <code>/confirm</code>"
+                        ),
+                        important=True,
+                    )
                 except Exception as e:
                     print(f"scan notify {uid} {symbol}:", e)
-            time.sleep(0.8)
+            time.sleep(0.6)
         except Exception as e:
             print(f"scan {symbol}:", e)
 
@@ -5534,6 +5607,8 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         dist_struct = detect_failed_hh_distribution(df_4h, lookback=45)
         fvg_ctx = detect_fvg_imbalance(df_4h, lookback=28)
         spring_ctx = detect_wyckoff_spring(df_4h, lookback=40)
+        hs_ctx = detect_head_and_shoulders(df_4h, lookback=50)
+        power_ctx = detect_buyer_seller_power(df_4h, lookback=6)
         retest_pat = detect_retest_patterns(df_4h, lookback=50)
         wolfe = detect_wolfe_hint(df_4h, lookback=40)
         obs = detect_order_blocks(df_4h)
@@ -5627,6 +5702,14 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             if spring_ctx.get("direction") == higher:
                 score = min(100, score + 4)
             reasons.append(spring_ctx.get("note"))
+        if hs_ctx and hs_ctx.get("ok"):
+            if hs_ctx.get("direction") == higher:
+                score = min(100, score + 4)
+            reasons.append(hs_ctx.get("note"))
+        if power_ctx and power_ctx.get("ok"):
+            if power_ctx.get("bias") == higher:
+                score = min(100, score + 2)
+            reasons.append(power_ctx.get("note"))
         # Retest patterns (پرچم/وج/مثلث)
         if retest_pat and retest_pat.get("ok"):
             if retest_pat.get("direction") == "bullish" and higher == "صعودی":
@@ -5906,13 +5989,12 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                 sl = round(price - atr * 1.6, 4 if abs(price) < 10 else 2 if abs(price) < 100 else 1)
                 tp = round(price + atr * 1.6 * MIN_RR, 4 if abs(price) < 10 else 2 if abs(price) < 100 else 1)
 
-        # ---------- Pre-Alert ----------
+        # Pre-Alert دستی در /predict فقط اگر صریحاً فعال باشد (پیش‌فرض خاموش)
         pre_sent = False
-        if (not is_strong and not open_pos and score >= PRE_ALERT_SCORE_MIN and score < min_score_now
+        if (PRE_ALERT_AUTO_ENABLED and not is_strong and not open_pos
+                and score >= PRE_ALERT_SCORE_MIN and score < min_score_now
                 and can_send_pre_alert(uid, symbol)):
             note = f"امتیاز {score} نزدیک آستانه {min_score_now}"
-            if geo.get("bias") in ("صعودی", "نزولی") and not geo.get("trade_allowed"):
-                note += f" | NDS {geo['bias']} در حال تکمیل"
             mark_pre_alert(uid, symbol, score, note)
             pre_sent = True
             try:
@@ -5920,8 +6002,6 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
                     f"🔔 <b>Pre-Alert</b>\n"
                     f"<code>{esc(symbol)}</code> | امتیاز <code>{score}</code> / آستانه <code>{min_score_now}</code>\n"
                     f"{esc(note)}\n"
-                    f"سشن: {esc(session['name'])}\n"
-                    f"⏱ نزدیک سیگنال — فرصت آماده‌شدن داری.\n"
                     f"هنوز ورود مجاز نیست.",
                     parse_mode="HTML",
                 )
