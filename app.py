@@ -907,7 +907,7 @@ def get_funding_info(symbol):
 
 HYPERDASH_BASE = "https://data.hyperdash.com"
 _HYPERDASH_CACHE = {}
-_HYPERDASH_CACHE_TTL = 180  # ثانیه
+_HYPERDASH_CACHE_TTL = 60  # داده متقاطع کوتاه‌عمر — تازه‌تر
 
 
 def _hyperdash_key():
@@ -3280,6 +3280,202 @@ def detect_buyer_seller_power(df, lookback=6):
     else:
         level, bias, note = 4, "خنثی", "قدرت ۴/۶ — تعادل نسبی با تمایل فروش"
     out.update({"ok": True, "level": level, "bias": bias, "note": note})
+    return out
+
+
+def compute_volume_profile(df, lookback=80, bins=24):
+    """
+    Volume Profile تقریبی روی کندل‌های اخیر:
+    POC (بیشترین حجم قیمتی)، HVN/LVN، شکل D/P/b/Thin.
+    """
+    out = {
+        "ok": False, "poc": None, "vah": None, "val": None,
+        "shape": None, "bias": "خنثی", "note": None,
+        "role": None,  # support / resistance
+    }
+    if df is None or len(df) < 25:
+        return out
+    sub = df.tail(lookback).copy()
+    lo = float(sub["low"].min())
+    hi = float(sub["high"].max())
+    if hi <= lo:
+        return out
+    edges = np.linspace(lo, hi, bins + 1)
+    vol_bins = np.zeros(bins)
+    for _, row in sub.iterrows():
+        # توزیع حجم روی بازه high-low کندل
+        c_lo, c_hi = float(row["low"]), float(row["high"])
+        v = float(row.get("volume") or 0)
+        if v <= 0 or c_hi <= c_lo:
+            continue
+        for i in range(bins):
+            b0, b1 = edges[i], edges[i + 1]
+            overlap = max(0.0, min(c_hi, b1) - max(c_lo, b0))
+            if overlap > 0:
+                vol_bins[i] += v * (overlap / (c_hi - c_lo))
+    if vol_bins.sum() <= 0:
+        return out
+    poc_i = int(np.argmax(vol_bins))
+    poc = float((edges[poc_i] + edges[poc_i + 1]) / 2)
+    # Value Area ~70% volume حول POC
+    order = list(np.argsort(vol_bins)[::-1])
+    target = vol_bins.sum() * 0.7
+    acc = 0.0
+    selected = set()
+    for i in order:
+        selected.add(int(i))
+        acc += vol_bins[i]
+        if acc >= target:
+            break
+    sel = sorted(selected)
+    val = float(edges[sel[0]])
+    vah = float(edges[sel[-1] + 1])
+    # شکل پروفایل
+    mid = bins // 2
+    upper = vol_bins[mid:].sum()
+    lower = vol_bins[:mid].sum()
+    total = upper + lower + 1e-12
+    peak_pos = poc_i / max(bins - 1, 1)
+    thin = (vol_bins.max() / (vol_bins.mean() + 1e-12)) > 3.2 and (vol_bins > vol_bins.max() * 0.35).sum() <= 3
+    if thin:
+        shape, bias = "Thin", "روندی"
+    elif peak_pos > 0.62 and upper > lower * 1.15:
+        shape, bias = "P-Shape", "صعودی"
+    elif peak_pos < 0.38 and lower > upper * 1.15:
+        shape, bias = "b-Shape", "نزولی"
+    else:
+        shape, bias = "D-Shape", "خنثی/بالانس"
+    price = float(sub["close"].iloc[-1])
+    role = None
+    if price > poc * 1.001:
+        role = "POC به‌عنوان حمایت (قیمت بالای POC)"
+    elif price < poc * 0.999:
+        role = "POC به‌عنوان مقاومت (قیمت زیر POC)"
+    else:
+        role = "قیمت نزدیک POC — تعادل"
+    note = f"VP {shape} | POC {pfmt(poc)} | VA {pfmt(val)}–{pfmt(vah)} | {role}"
+    out.update({
+        "ok": True, "poc": poc, "vah": vah, "val": val,
+        "shape": shape, "bias": bias, "role": role, "note": note,
+    })
+    return out
+
+
+def classify_ma_trend_strength(df):
+    """
+    قدرت روند با MA20/MA50 (از راهنمای Strongly/Weakly Trending).
+    """
+    out = {"ok": False, "state": "نامشخص", "bias": "خنثی", "note": None}
+    if df is None or len(df) < 55:
+        return out
+    if "sma20" not in df.columns or "sma50" not in df.columns:
+        return out
+    s20 = df["sma20"].dropna()
+    s50 = df["sma50"].dropna()
+    if len(s20) < 8 or len(s50) < 8:
+        return out
+    a20, b20 = float(s20.iloc[-1]), float(s20.iloc[-6])
+    a50, b50 = float(s50.iloc[-1]), float(s50.iloc[-6])
+    price = float(df["close"].iloc[-1])
+    gap = abs(a20 - a50) / max(price, 1e-9) * 100
+    gap_prev = abs(float(s20.iloc[-6]) - float(s50.iloc[-6])) / max(price, 1e-9) * 100
+    widening = gap > gap_prev * 1.05
+    if a20 > a50 and a20 > b20 and a50 >= b50 * 0.998:
+        if widening and gap > 0.35:
+            state, bias = "صعودی قوی", "صعودی"
+        else:
+            state, bias = "صعودی ضعیف", "صعودی"
+    elif a20 < a50 and a20 < b20 and a50 <= b50 * 1.002:
+        if widening and gap > 0.35:
+            state, bias = "نزولی قوی", "نزولی"
+        else:
+            state, bias = "نزولی ضعیف", "نزولی"
+    else:
+        state, bias = "بدون روند واضح", "خنثی"
+    out.update({
+        "ok": True, "state": state, "bias": bias,
+        "note": f"MA20/50: {state} (فاصله ≈ {gap:.2f}%)",
+        "gap_pct": gap,
+    })
+    return out
+
+
+def detect_trendline_break(df, lookback=40):
+    """
+    شکست خط اکشن ساده (۲–۳ تاچ):
+    صعودی: خط اتصال کف‌ها شکسته شود → سیگنال نزولی
+    نزولی: خط اتصال سقف‌ها شکسته شود → سیگنال صعودی
+    """
+    out = {"ok": False, "note": None, "direction": None, "risk": None}
+    if df is None or len(df) < lookback:
+        return out
+    sub = df.tail(lookback).reset_index(drop=True)
+    atr = float(calc_atr(df).iloc[-1] or 0)
+    if atr <= 0:
+        return out
+    nodes = detect_swing_nodes(sub, lb=2, atr_mult=0.3)
+    lows = [n for n in nodes if n["type"] == "low"]
+    highs = [n for n in nodes if n["type"] == "high"]
+    price = float(sub["close"].iloc[-1])
+    n = len(sub) - 1
+    # upward action line from last 2-3 lows
+    if len(lows) >= 2:
+        pts = lows[-3:] if len(lows) >= 3 else lows[-2:]
+        x1, y1 = pts[0]["index"], pts[0]["price"]
+        x2, y2 = pts[-1]["index"], pts[-1]["price"]
+        if x2 > x1 and y2 >= y1 - atr * 0.2:
+            slope = (y2 - y1) / (x2 - x1)
+            line_now = y2 + slope * (n - x2)
+            # safety line از سقف‌های اخیر
+            risk = "بالا"
+            if len(highs) >= 2:
+                sh = highs[-2:]
+                sx1, sy1 = sh[0]["index"], sh[0]["price"]
+                sx2, sy2 = sh[-1]["index"], sh[-1]["price"]
+                if sx2 > sx1:
+                    sslope = (sy2 - sy1) / (sx2 - sx1)
+                    safety = sy2 + sslope * (n - sx2)
+                    if abs(price - safety) < atr * 1.2:
+                        risk = "پایین"
+            if price < line_now - atr * 0.15:
+                out.update({
+                    "ok": True, "direction": "نزولی", "risk": risk,
+                    "note": f"شکست خط اکشن صعودی ({len(pts)} تاچ) | ریسک {risk}",
+                })
+                return out
+    if len(highs) >= 2:
+        pts = highs[-3:] if len(highs) >= 3 else highs[-2:]
+        x1, y1 = pts[0]["index"], pts[0]["price"]
+        x2, y2 = pts[-1]["index"], pts[-1]["price"]
+        if x2 > x1 and y2 <= y1 + atr * 0.2:
+            slope = (y2 - y1) / (x2 - x1)
+            line_now = y2 + slope * (n - x2)
+            risk = "بالا"
+            if price > line_now + atr * 0.15:
+                out.update({
+                    "ok": True, "direction": "صعودی", "risk": risk,
+                    "note": f"شکست خط اکشن نزولی ({len(pts)} تاچ) | ریسک {risk}",
+                })
+    return out
+
+
+def refresh_live_market(symbol):
+    """
+    استعلام لحظه‌ای بدون اتکا به کش محلی:
+    قیمت توافقی + فاندینگ واقعی.
+    """
+    out = {"price": None, "funding": None, "funding_info": {}, "ts": datetime.now(timezone.utc).isoformat()}
+    try:
+        multi = get_multi_exchange_prices(symbol)
+        out["price"] = multi.get("consensus")
+    except Exception as e:
+        print("refresh price:", e)
+    try:
+        fi = get_funding_info(symbol)
+        out["funding_info"] = fi
+        out["funding"] = fi.get("rate")
+    except Exception as e:
+        print("refresh funding:", e)
     return out
 
 
@@ -5679,6 +5875,17 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
         spring_ctx = detect_wyckoff_spring(df_4h, lookback=40)
         hs_ctx = detect_head_and_shoulders(df_4h, lookback=50)
         power_ctx = detect_buyer_seller_power(df_4h, lookback=6)
+        vol_profile = compute_volume_profile(df_4h, lookback=80, bins=24)
+        ma_strength = classify_ma_trend_strength(df_4h)
+        tl_break = detect_trendline_break(df_4h, lookback=40)
+        # تازه کردن قیمت/فاندینگ لحظه‌ای در انتهای محاسبات سنگین
+        live_snap = refresh_live_market(symbol)
+        if live_snap.get("price"):
+            live_price = float(live_snap["price"])
+            price = live_price
+        if live_snap.get("funding") is not None:
+            funding = live_snap["funding"]
+            funding_info = live_snap.get("funding_info") or funding_info
         retest_pat = detect_retest_patterns(df_4h, lookback=50)
         wolfe = detect_wolfe_hint(df_4h, lookback=40)
         obs = detect_order_blocks(df_4h)
@@ -5780,6 +5987,20 @@ async def _run_predict(update: Update, uid: int, symbol: str, margin: float, lev
             if power_ctx.get("bias") == higher:
                 score = min(100, score + 2)
             reasons.append(power_ctx.get("note"))
+        if vol_profile and vol_profile.get("ok"):
+            if vol_profile.get("bias") in ("صعودی", "نزولی") and vol_profile.get("bias") == higher:
+                score = min(100, score + 3)
+            elif vol_profile.get("shape") == "D-Shape" and higher in ("صعودی", "نزولی"):
+                score = max(0, score - 2)  # بالانس → احتیاط
+            reasons.append(vol_profile.get("note"))
+        if ma_strength and ma_strength.get("ok"):
+            if ma_strength.get("bias") == higher:
+                score = min(100, score + (4 if "قوی" in (ma_strength.get("state") or "") else 2))
+            reasons.append(ma_strength.get("note"))
+        if tl_break and tl_break.get("ok"):
+            if tl_break.get("direction") == higher:
+                score = min(100, score + (5 if tl_break.get("risk") == "پایین" else 3))
+            reasons.append(tl_break.get("note"))
         # Retest patterns (پرچم/وج/مثلث)
         if retest_pat and retest_pat.get("ok"):
             if retest_pat.get("direction") == "bullish" and higher == "صعودی":
